@@ -47,6 +47,9 @@ const score = async (isCorrect: boolean) => {
   try {
     await axios.post(`${API_URL}/submissions/${selected.value.id}/score`, { points })
     queue.value = queue.value.filter(s => s.id !== selected.value!.id)
+
+    await loadHistory()
+
     if (queue.value.length > 0) {
       selectSub(queue.value[Math.min(currentIndex.value, queue.value.length - 1)], currentIndex.value)
     } else {
@@ -99,7 +102,7 @@ onUnmounted(() => { window.removeEventListener('keydown', handleKeydown); socket
     <!-- Правая панель: Просмотр и кнопки -->
     <div class="flex-1 flex flex-col">
       <div v-if="selected" class="flex-1 p-6 overflow-y-auto flex flex-col items-center">
-        <img :src="`${API_URL}/uploads/${selected.image.filePath}`" class="max-h-[60vh] rounded-lg shadow-lg mb-4 border" />
+        <img :src="`http://localhost:3004/uploads/${selected.image.filePath}`" />
         <div class="bg-white p-4 rounded-lg shadow w-full max-w-2xl flex justify-between items-center">
           <div>
             <div class="flex items-center gap-3">

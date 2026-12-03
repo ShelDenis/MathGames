@@ -18,6 +18,37 @@ router.get('/pending', authMiddleware, requireRole('JURY', 'ADMIN'), async (req:
   res.json(submissions);
 });
 
+router.get('/scored', async (req: Request, res: Response) => {
+  try {
+    const submissions = await prisma.submission.findMany({
+      where: { 
+        status: { 
+          in: ['SCORED', 'RESOLVED'] 
+        } 
+      },
+      include: { 
+        task: true, 
+        team: true,
+        image: true 
+      },
+      orderBy: { updatedAt: 'desc' }
+    });
+    res.json(submissions);
+  } catch (error) {
+    console.error('Ошибка загрузки истории:', error);
+    res.status(500).json({ error: 'Ошибка загрузки истории' });
+  }
+});
+
+router.get('/scoreboard', async (req: Request, res: Response) => {
+  const submissions = await prisma.submission.findMany({
+    where: { status: { in: ['SCORED', 'APPEALED', 'RESOLVED'] } },
+    include: { task: true, team: true, appeal: true },
+    orderBy: { createdAt: 'desc' },
+  });
+  res.json(submissions);
+});
+
 // Р’С‹СЃС‚Р°РІРёС‚СЊ Р±Р°Р»Р»С‹ (РґР»СЏ Р¶СЋСЂРё)
 // РџСѓС‚СЊ Р±СѓРґРµС‚: POST /api/submissions/:id/score
 router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (req: AuthRequest, res: Response) => {
@@ -69,13 +100,5 @@ router.post('/:id/appeal', authMiddleware, requireRole('STUDENT', 'ADMIN'), asyn
 // РџРѕР»СѓС‡РёС‚СЊ С‚Р°Р±Р»Рѕ (РґР»СЏ РІСЃРµС…)
 // РџСѓС‚СЊ Р±СѓРґРµС‚: GET /api/submissions/scoreboard 
 // (Р’ server.ts РїРѕРґРєР»СЋС‡РёРј РєР°Рє /api/scoreboard РґР»СЏ РєСЂР°СЃРѕС‚С‹)
-router.get('/scoreboard', async (req: Request, res: Response) => {
-  const submissions = await prisma.submission.findMany({
-    where: { status: { in: ['SCORED', 'APPEALED', 'RESOLVED'] } },
-    include: { task: true, team: true, appeal: true },
-    orderBy: { createdAt: 'desc' },
-  });
-  res.json(submissions);
-});
 
 export default router;
