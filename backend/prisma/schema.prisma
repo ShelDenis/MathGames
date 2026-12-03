@@ -77,7 +77,7 @@ model Task {
   tournamentId  String?
   tournament    Tournament?    @relation(fields: [tournamentId], references: [id], onDelete: SetNull) // ← ОБРАТНАЯ СВЯЗЬ
   submissions   Submission[]
-  code          String?        @unique
+  code          String?
   printedBlanks PrintedBlank[]
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
