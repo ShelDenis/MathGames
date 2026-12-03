@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
+import { ref, onMounted, computed, watch } from 'vue'
 import axios from 'axios'
-import { io, Socket } from 'socket.io-client'
 
 const API_URL = 'http://localhost:3001/api'
 const WS_URL = 'http://localhost:3001'
