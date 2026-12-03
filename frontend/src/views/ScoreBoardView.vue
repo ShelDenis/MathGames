@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { ref, onMounted, computed, watch } from 'vue'
+import { ref, onMounted, onUnmounted, computed, watch } from 'vue'
 import axios from 'axios'
+import { io, Socket } from 'socket.io-client'
 
 const API_URL = 'http://localhost:3001/api'
 const WS_URL = 'http://localhost:3001'
@@ -34,59 +35,99 @@ const showAppealModal = ref(false)
 const selectedSub = ref<Submission | null>(null)
 const appealReason = ref('')
 
-let socket: Socket | null = null
+// 🛡️ Флаг монтирования для защиты от async-гонок
+let isMounted = true
 
+let socket: Socket | null = null
+let socketConnected = false
+
+// 🛡️ Безопасное отключение сокета
+const disconnectSocket = () => {
+  if (socket) {
+    try {
+      socket.disconnect()
+    } catch (e) {
+      // ignore
+    }
+    socket = null
+    socketConnected = false
+  }
+}
+
+// 🛡️ Единый onUnmounted
+onUnmounted(() => {
+  isMounted = false
+  disconnectSocket()
+})
+
+// 🛡️ Безопасный computed — никогда не падает
 const scoreboard = computed(() => {
   const matrix: Record<string, Record<string, Submission>> = {}
-  teams.value.forEach(t => {
-    matrix[t.id] = {}
-    tasks.value.forEach(task => {
-      const s = submissions.value.find(sub => sub.teamId === t.id && sub.taskId === task.id)
-      if (s) matrix[t.id][task.id] = s
+  if (!teams.value || !tasks.value) return matrix
+
+  try {
+    teams.value.forEach(t => {
+      if (!t?.id) return
+      matrix[t.id] = {}
+      tasks.value.forEach(task => {
+        if (!task?.id) return
+        const s = submissions.value.find(sub => sub?.teamId === t.id && sub?.taskId === task.id)
+        if (s) matrix[t.id][task.id] = s
+      })
     })
-  })
+  } catch (e) {
+    console.warn('Ошибка в scoreboard computed:', e)
+  }
   return matrix
 })
 
 const getCellClass = (sub?: Submission) => {
   if (!sub) return 'bg-gray-100 text-gray-300'
-  if (sub.status === 'APPEALED') return 'bg-yellow-200 text-yellow-900'
-  if (sub.status === 'RESOLVED' && sub.appeal?.status === 'ACCEPTED') return 'bg-green-400 text-white'
-  if (sub.status === 'RESOLVED' && sub.appeal?.status === 'REJECTED') return 'bg-red-400 text-white'
-  if (sub.points > 0) return 'bg-green-500 text-white'
+  try {
+    if (sub.status === 'APPEALED') return 'bg-yellow-200 text-yellow-900'
+    if (sub.status === 'RESOLVED' && sub.appeal?.status === 'ACCEPTED') return 'bg-green-400 text-white'
+    if (sub.status === 'RESOLVED' && sub.appeal?.status === 'REJECTED') return 'bg-red-400 text-white'
+    if (sub.points > 0) return 'bg-green-500 text-white'
+  } catch (e) {
+    // ignore
+  }
   return 'bg-red-500 text-white'
 }
 
 const getTotalPoints = (teamId: string) => {
-  return Object.values(scoreboard.value[teamId] || {}).reduce((sum: number, s: any) => sum + (s.points || 0), 0)
+  try {
+    const vals = scoreboard.value[teamId]
+    if (!vals) return 0
+    return Object.values(vals).reduce((sum: number, s: any) => sum + (s?.points || 0), 0)
+  } catch (e) {
+    return 0
+  }
 }
 
-// Открыть модалку апелляции
 const openAppeal = (sub: Submission) => {
   selectedSub.value = sub
   appealReason.value = ''
   showAppealModal.value = true
 }
 
-// Подать апелляцию
 const submitAppeal = async () => {
   if (!selectedSub.value || !appealReason.value) return
   try {
     await axios.post(`${API_URL}/submissions/${selectedSub.value.id}/appeal`, {
       reason: appealReason.value
     })
+    if (!isMounted) return // 🛡️
     showAppealModal.value = false
-    // Сбрасываем кеш — данные точно изменились
     delete etagCache.value[selectedTournamentId.value]
     delete dataCache.value[selectedTournamentId.value]
     await loadData(true)
   } catch (e) {
+    if (!isMounted) return
     console.error('Ошибка подачи апелляции:', e)
     alert('Не удалось подать апелляцию')
   }
 }
 
-// 🚀 Умная загрузка: задачи + команды всегда свежие, табло — с ETag
 const loadTasksAndTeams = async () => {
   if (!selectedTournamentId.value) return
   try {
@@ -94,10 +135,14 @@ const loadTasksAndTeams = async () => {
       axios.get(`${API_URL}/tasks?tournamentId=${selectedTournamentId.value}`),
       axios.get(`${API_URL}/tournaments/${selectedTournamentId.value}/teams`)
     ])
-    tasks.value = tRes.data
-    teams.value = tmRes.data
+    if (!isMounted) return // 🛡️
+    tasks.value = Array.isArray(tRes.data) ? tRes.data : []
+    teams.value = Array.isArray(tmRes.data) ? tmRes.data : []
   } catch (e) {
+    if (!isMounted) return
     console.error('Ошибка загрузки задач/команд:', e)
+    tasks.value = []
+    teams.value = []
   }
 }
 
@@ -114,7 +159,8 @@ const loadScoreboard = async (force = false) => {
 
     const response = await axios.get(`${API_URL}/scoreboard`, { headers })
 
-    // Если сервер вернул 304 — axios не бросает ошибку, а вернёт пустое тело
+    if (!isMounted) return // 🛡️
+
     if (response.status === 304) {
       submissions.value = dataCache.value[selectedTournamentId.value] || []
       console.log('♻️ Табло не изменилось, использован кеш')
@@ -123,11 +169,11 @@ const loadScoreboard = async (force = false) => {
       if (serverEtag) {
         etagCache.value[selectedTournamentId.value] = serverEtag
       }
-      dataCache.value[selectedTournamentId.value] = response.data
-      submissions.value = response.data
+      dataCache.value[selectedTournamentId.value] = Array.isArray(response.data) ? response.data : []
+      submissions.value = dataCache.value[selectedTournamentId.value]
     }
   } catch (e: any) {
-    // Axios может бросить на 304 в некоторых конфигурациях
+    if (!isMounted) return
     if (e.response?.status === 304) {
       submissions.value = dataCache.value[selectedTournamentId.value] || []
       console.log('♻️ Табло не изменилось (через catch), использован кеш')
@@ -135,63 +181,85 @@ const loadScoreboard = async (force = false) => {
       console.error('Ошибка загрузки табло:', e)
     }
   } finally {
-    isLoading.value = false
+    if (isMounted) isLoading.value = false
   }
 }
 
 const loadData = async (force = false) => {
-  await loadTasksAndTeams()
-  await loadScoreboard(force)
+  try {
+    await loadTasksAndTeams()
+    if (!isMounted) return // 🛡️
+    await loadScoreboard(force)
+  } catch (e) {
+    if (!isMounted) return
+    console.error('Критическая ошибка loadData:', e)
+  }
 }
 
 const loadTournaments = async () => {
   try {
     const { data } = await axios.get(`${API_URL}/tournaments`)
-    tournaments.value = data
-    if (data.length > 0) selectedTournamentId.value = data[0].id
+    if (!isMounted) return // 🛡️
+    tournaments.value = Array.isArray(data) ? data : []
+    if (tournaments.value.length > 0 && !selectedTournamentId.value) {
+      selectedTournamentId.value = tournaments.value[0].id
+    }
   } catch (e) {
+    if (!isMounted) return
     console.error('Ошибка загрузки турниров:', e)
   }
 }
 
-// 🚀 Live-обновления через Socket.IO
+// 🛡️ Live-обновления через Socket.IO с проверкой isMounted
 const setupSocket = () => {
-  socket = io(WS_URL)
+  if (socketConnected) return
 
-  const invalidateAndReload = () => {
-    delete etagCache.value[selectedTournamentId.value]
-    delete dataCache.value[selectedTournamentId.value]
-    loadScoreboard(true)
+  try {
+    socket = io(WS_URL, {
+      reconnection: true,
+      reconnectionAttempts: 3,
+      timeout: 5000
+    })
+    socketConnected = true
+
+    const invalidateAndReload = () => {
+      if (!isMounted) return // 🛡️ КРИТИЧНО: не обновляем размонтированный компонент
+      delete etagCache.value[selectedTournamentId.value]
+      delete dataCache.value[selectedTournamentId.value]
+      loadScoreboard(true)
+    }
+
+    socket.on('scoreboard_updated', () => {
+      console.log('📡 Обновление табло')
+      invalidateAndReload()
+    })
+
+    socket.on('new_submission', () => {
+      console.log('📡 Новая работа')
+      invalidateAndReload()
+    })
+
+    socket.on('new_appeal', () => {
+      console.log('📡 Новая апелляция')
+      invalidateAndReload()
+    })
+
+    socket.on('appeal_resolved', () => {
+      console.log('📡 Апелляция рассмотрена')
+      invalidateAndReload()
+    })
+
+    socket.on('submission_scored', () => {
+      console.log('📡 Работа оценена')
+      invalidateAndReload()
+    })
+  } catch (e) {
+    console.error('Ошибка Socket.IO:', e)
   }
-
-  socket.on('scoreboard_updated', () => {
-    console.log('📡 Обновление табло')
-    invalidateAndReload()
-  })
-
-  socket.on('new_submission', () => {
-    console.log('📡 Новая работа')
-    invalidateAndReload()
-  })
-
-  socket.on('new_appeal', () => {
-    console.log('📡 Новая апелляция')
-    invalidateAndReload()
-  })
-
-  socket.on('appeal_resolved', () => {
-    console.log('📡 Апелляция рассмотрена')
-    invalidateAndReload()
-  })
-
-  socket.on('submission_scored', () => {
-    console.log('📡 Работа оценена')
-    invalidateAndReload()
-  })
 }
 
 watch(selectedTournamentId, (newId) => {
-  // Мгновенно показываем кеш, если он есть
+  if (!isMounted) return // 🛡️
   if (dataCache.value[newId]) {
     submissions.value = dataCache.value[newId]
   }
@@ -202,12 +270,7 @@ onMounted(() => {
   loadTournaments()
   setupSocket()
 })
-
-onUnmounted(() => {
-  socket?.disconnect()
-})
 </script>
-
 <template>
   <div class="p-4 max-w-full mx-auto">
     <h1 class="text-2xl font-bold mb-4">🏆 Табло результатов</h1>
