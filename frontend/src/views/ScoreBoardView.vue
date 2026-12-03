@@ -3,6 +3,8 @@ import { ref, onMounted, computed, watch } from 'vue'
 import axios from 'axios'
 
 const API_URL = 'http://localhost:3001/api'
+const WS_URL = 'http://localhost:3001'
+
 interface Task { id: string; title: string; code: string; maxPoints: number }
 interface Team { id: string; name: string }
 interface Submission {
@@ -12,6 +14,8 @@ interface Submission {
   points: number
   status: string
   appeal?: { status: string } | null
+  task?: Task
+  team?: Team
 }
 
 const tasks = ref<Task[]>([])
@@ -19,11 +23,18 @@ const teams = ref<Team[]>([])
 const submissions = ref<Submission[]>([])
 const tournaments = ref<any[]>([])
 const selectedTournamentId = ref('')
+const isLoading = ref(false)
+
+// 🚀 Кеши: ETag и данные по каждому турниру
+const etagCache = ref<Record<string, string>>({})
+const dataCache = ref<Record<string, Submission[]>>({})
 
 // Модалка апелляции
 const showAppealModal = ref(false)
 const selectedSub = ref<Submission | null>(null)
 const appealReason = ref('')
+
+let socket: Socket | null = null
 
 const scoreboard = computed(() => {
   const matrix: Record<string, Record<string, Submission>> = {}
@@ -65,27 +76,72 @@ const submitAppeal = async () => {
       reason: appealReason.value
     })
     showAppealModal.value = false
-    await loadData()
+    // Сбрасываем кеш — данные точно изменились
+    delete etagCache.value[selectedTournamentId.value]
+    delete dataCache.value[selectedTournamentId.value]
+    await loadData(true)
   } catch (e) {
     console.error('Ошибка подачи апелляции:', e)
     alert('Не удалось подать апелляцию')
   }
 }
 
-const loadData = async () => {
+// 🚀 Умная загрузка: задачи + команды всегда свежие, табло — с ETag
+const loadTasksAndTeams = async () => {
   if (!selectedTournamentId.value) return
   try {
-    const [tRes, tmRes, sRes] = await Promise.all([
+    const [tRes, tmRes] = await Promise.all([
       axios.get(`${API_URL}/tasks?tournamentId=${selectedTournamentId.value}`),
-      axios.get(`${API_URL}/tournaments/${selectedTournamentId.value}/teams`),
-      axios.get(`${API_URL}/scoreboard`)
+      axios.get(`${API_URL}/tournaments/${selectedTournamentId.value}/teams`)
     ])
     tasks.value = tRes.data
     teams.value = tmRes.data
-    submissions.value = sRes.data
   } catch (e) {
-    console.error('Ошибка загрузки данных табло:', e)
+    console.error('Ошибка загрузки задач/команд:', e)
   }
+}
+
+const loadScoreboard = async (force = false) => {
+  if (!selectedTournamentId.value) return
+  isLoading.value = true
+
+  try {
+    const etag = etagCache.value[selectedTournamentId.value]
+    const headers: Record<string, string> = {}
+    if (etag && !force) {
+      headers['If-None-Match'] = etag
+    }
+
+    const response = await axios.get(`${API_URL}/scoreboard`, { headers })
+
+    // Если сервер вернул 304 — axios не бросает ошибку, а вернёт пустое тело
+    if (response.status === 304) {
+      submissions.value = dataCache.value[selectedTournamentId.value] || []
+      console.log('♻️ Табло не изменилось, использован кеш')
+    } else {
+      const serverEtag = response.headers['etag']
+      if (serverEtag) {
+        etagCache.value[selectedTournamentId.value] = serverEtag
+      }
+      dataCache.value[selectedTournamentId.value] = response.data
+      submissions.value = response.data
+    }
+  } catch (e: any) {
+    // Axios может бросить на 304 в некоторых конфигурациях
+    if (e.response?.status === 304) {
+      submissions.value = dataCache.value[selectedTournamentId.value] || []
+      console.log('♻️ Табло не изменилось (через catch), использован кеш')
+    } else {
+      console.error('Ошибка загрузки табло:', e)
+    }
+  } finally {
+    isLoading.value = false
+  }
+}
+
+const loadData = async (force = false) => {
+  await loadTasksAndTeams()
+  await loadScoreboard(force)
 }
 
 const loadTournaments = async () => {
@@ -98,10 +154,57 @@ const loadTournaments = async () => {
   }
 }
 
-watch(selectedTournamentId, () => loadData())
+// 🚀 Live-обновления через Socket.IO
+const setupSocket = () => {
+  socket = io(WS_URL)
+
+  const invalidateAndReload = () => {
+    delete etagCache.value[selectedTournamentId.value]
+    delete dataCache.value[selectedTournamentId.value]
+    loadScoreboard(true)
+  }
+
+  socket.on('scoreboard_updated', () => {
+    console.log('📡 Обновление табло')
+    invalidateAndReload()
+  })
+
+  socket.on('new_submission', () => {
+    console.log('📡 Новая работа')
+    invalidateAndReload()
+  })
+
+  socket.on('new_appeal', () => {
+    console.log('📡 Новая апелляция')
+    invalidateAndReload()
+  })
+
+  socket.on('appeal_resolved', () => {
+    console.log('📡 Апелляция рассмотрена')
+    invalidateAndReload()
+  })
+
+  socket.on('submission_scored', () => {
+    console.log('📡 Работа оценена')
+    invalidateAndReload()
+  })
+}
+
+watch(selectedTournamentId, (newId) => {
+  // Мгновенно показываем кеш, если он есть
+  if (dataCache.value[newId]) {
+    submissions.value = dataCache.value[newId]
+  }
+  loadData()
+})
 
 onMounted(() => {
   loadTournaments()
+  setupSocket()
+})
+
+onUnmounted(() => {
+  socket?.disconnect()
 })
 </script>
 
@@ -117,30 +220,30 @@ onMounted(() => {
       </select>
     </div>
 
+    <!-- Индикатор загрузки -->
+    <div v-if="isLoading" class="text-center text-gray-500 py-4">⏳ Загрузка...</div>
+
     <!-- Таблица результатов -->
-    <div v-if="tasks.length > 0 && teams.length > 0" class="overflow-x-auto shadow-lg rounded-lg border">
+    <div v-else-if="tasks.length > 0 && teams.length > 0" class="overflow-x-auto shadow-lg rounded-lg border">
       <table class="w-full border-collapse text-sm">
         <thead>
           <tr class="bg-gray-800 text-white">
-            <!-- Столбец команд: ширина по содержимому, без переноса -->
+            <!-- Столбец команд: сужен до ширины содержимого -->
             <th class="border border-gray-600 p-2 text-left sticky left-0 bg-gray-800 z-10 whitespace-nowrap">
               Команда
             </th>
-            <!-- Столбцы задач: код или fallback №1, №2... -->
+            <!-- Только коды задач, с fallback №1, №2... -->
             <th
               v-for="(task, idx) in tasks"
               :key="task.id"
-              class="border border-gray-600 p-1 text-center min-w-[50px]"
+              class="border border-gray-600 p-1 text-center min-w-[40px]"
               :title="task.title"
             >
               <div class="text-xs font-mono font-bold">
                 {{ task.code || `№${idx + 1}` }}
               </div>
             </th>
-            <!-- Итоговая сумма -->
-            <th class="border border-gray-600 p-2 text-center bg-blue-900 font-bold min-w-[60px]">
-              Σ
-            </th>
+            <th class="border border-gray-600 p-2 text-center bg-blue-900 font-bold min-w-[60px]">Σ</th>
           </tr>
         </thead>
         <tbody>
@@ -159,7 +262,6 @@ onMounted(() => {
                 getCellClass(scoreboard[team.id]?.[task.id])
               ]"
             >
-              <!-- Баллы -->
               <span>{{ scoreboard[team.id]?.[task.id]?.points ?? '' }}</span>
 
               <!-- Кнопка апелляции (появляется при наведении, только для SCORED) -->
@@ -191,7 +293,6 @@ onMounted(() => {
               </span>
             </td>
 
-            <!-- Итоговая сумма по команде -->
             <td class="border border-gray-300 p-2 text-center font-bold bg-blue-50 text-lg">
               {{ getTotalPoints(team.id) }}
             </td>
