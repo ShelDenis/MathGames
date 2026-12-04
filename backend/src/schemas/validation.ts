@@ -17,6 +17,7 @@ export const createTaskSchema = z.object({
   description: z.string().min(1),
   maxPoints: z.number().int().positive(),
   tournamentId: z.string().uuid().optional(),
+  code: z.string().min(1).max(10).optional(),
 });
 
 export const createTournamentSchema = z.object({

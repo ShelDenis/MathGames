@@ -14,7 +14,8 @@ const newTask = ref({
   title: '', 
   description: '', 
   maxPoints: 10,
-  tournamentId: '' 
+  tournamentId: '',
+  code: ''
 })
 
 const API_URL = 'http://localhost:3001/api'
@@ -90,7 +91,17 @@ onMounted(loadTasks)
           </option>
         </select>
       </div>
-
+      <div class="mb-3">
+        <label class="block font-semibold mb-1">
+          Код задачи <span class="text-gray-500 text-sm font-normal">(необязательно, автогенерация)</span>:
+        </label>
+        <input
+          v-model="newTask.code"
+          class="w-full p-2 border rounded font-mono"
+          placeholder="T001 (или оставьте пустым для автогенерации)"
+          maxlength="10"
+        />
+      </div>
       <input
         v-model="newTask.title"
         placeholder="Название задачи (например, 'Теорема Пифагора')"
@@ -129,7 +140,6 @@ onMounted(loadTasks)
     :key="task.id"
     class="p-5 bg-white border border-gray-200 rounded-lg shadow-sm hover:shadow-md transition"
   >
-    <!-- 👇 ВОТ ЭТОТ БЛОК ВЫ СЛУЧАЙНО УДАЛИЛИ -->
     <div class="flex justify-between items-start">
       <div class="flex-1">
         <h3 class="text-lg font-bold text-gray-800">{{ task.title }}</h3>
@@ -139,7 +149,6 @@ onMounted(loadTasks)
         </span>
       </div>
     </div>
-    <!-- 👆 КОНЕЦ УДАЛЁННОГО БЛОКА -->
 
     <!-- Кнопки генерации бланков -->
     <div class="mt-4 flex gap-2 flex-wrap">
