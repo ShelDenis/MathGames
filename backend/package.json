@@ -41,6 +41,10 @@
     "dev": "nodemon --exec tsx src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
-    "dev:worker": "nodemon --exec tsx src/image-worker.ts"
+    "worker": "tsx src/image-worker.ts",
+    "dev:worker": "nodemon --exec tsx src/image-worker.ts",
+    "db:push": "prisma db push",
+    "db:generate": "prisma generate",
+    "db:check": "tsx scripts/check-db.ts"
   }
 }

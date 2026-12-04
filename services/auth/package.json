@@ -9,7 +9,8 @@
     "start": "node dist/server.js",
     "db:generate": "prisma generate",
     "db:push": "prisma db push",
-    "seed": "tsx prisma/seed.ts"
+    "seed": "tsx prisma/seed.ts",
+    "db:check": "tsx scripts/check-db.ts"
   },
   "dependencies": {
     "@prisma/client": "^5.22.0",
@@ -29,4 +30,5 @@
     "tsx": "^4.23.15",
     "typescript": "^5.9.3"
   }
+  
 }

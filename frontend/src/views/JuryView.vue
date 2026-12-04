@@ -7,7 +7,7 @@ const API_URL = 'http://localhost:3001/api'
 let socket: Socket
 
 // TODO: Замените на реальный ID турнира из профиля пользователя (auth.user.tournamentId)
-const USER_TOURNAMENT_ID = 'current-tournament-id' 
+const USER_TOURNAMENT_ID = 'current-tournament-id'
 
 interface Submission {
   id: string; taskId: string; teamId: string; multiplier: number;
