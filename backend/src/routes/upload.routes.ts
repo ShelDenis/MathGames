@@ -46,41 +46,69 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(400).json({ error: 'Файл не загружен' });
     }
 
-    // Создаём запись о загруженном изображении
+    const key = req.get('Idempotency-Key')?.trim();
+    if (!key || key.length > 200) {
+      await fs.promises.unlink(req.file.path).catch(() => undefined);
+      return res.status(400).json({ error: 'Требуется корректный Idempotency-Key' });
+    }
+
+    const uploadedBy = req.user!.id;
+    const existing = await prisma.blankImage.findUnique({
+      where: {
+        uploadedBy_idempotencyKey: {
+          uploadedBy,
+          idempotencyKey: key
+        }
+      }
+    });
+
+    if (existing) {
+      await fs.promises.unlink(req.file.path).catch(() => undefined);
+
+      try {
+        await enqueueImage({
+          imageId: existing.id,
+          filePath: path.join(uploadDir, existing.filePath),
+          uploadedById: uploadedBy
+        });
+      } catch (queueError) {
+        console.error('Не удалось восстановить задание очереди:', queueError);
+        return res.status(503).json({
+          error: 'Очередь временно недоступна',
+          imageId: existing.id,
+          retryable: true
+        });
+      }
+
+      return res.json({
+        success: true,
+        imageId: existing.id,
+        message: 'Повторный запрос: используется существующее изображение'
+      });
+    }
+
     const blankImage = await prisma.blankImage.create({
       data: {
         filePath: req.file.filename,
         status: 'PROCESSING',
-        uploadedBy: req.user!.id,
-      },
+        uploadedBy,
+        idempotencyKey: key
+      }
     });
 
-    // Асинхронная обработка изображения
-    // processImage(blankImage.id, req.file.path);
-
-    // res.json({
-    //   success: true,
-    //   imageId: blankImage.id,
-    //   message: 'Загружено, обрабатывается'
-    // });
-
-    // Добавляем изображение в очередь обработки.
     try {
       await enqueueImage({
         imageId: blankImage.id,
         filePath: req.file.path,
-        uploadedById: req.user!.id
+        uploadedById: uploadedBy
       });
     } catch (queueError) {
+      // Не ставим FAILED: запись должна быть восстановлена после сбоя Redis.
       console.error('Не удалось добавить изображение в очередь:', queueError);
-
-      await prisma.blankImage.update({
-        where: { id: blankImage.id },
-        data: { status: 'FAILED' }
-      });
-
       return res.status(503).json({
-        error: 'Очередь обработки изображений недоступна'
+        error: 'Очередь временно недоступна',
+        imageId: blankImage.id,
+        retryable: true
       });
     }
 
@@ -89,11 +117,9 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       imageId: blankImage.id,
       message: 'Изображение добавлено в очередь обработки'
     });
-
   } catch (error) {
     console.error('Ошибка загрузки:', error);
-    res.status(500).json({ error: 'Ошибка загрузки файла' });
+    return res.status(500).json({ error: 'Ошибка загрузки файла' });
   }
 });
-
 export default router;

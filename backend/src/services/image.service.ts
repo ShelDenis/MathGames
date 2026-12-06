@@ -1,5 +1,4 @@
-
-import sharp from 'sharp';
+﻿import sharp from 'sharp';
 import jsQR from 'jsqr';
 import path from 'path';
 import prisma from '../config/database';
@@ -7,93 +6,104 @@ import { getIO } from '../config/socket';
 
 export async function processImage(imageId: string, filePath: string) {
   const io = getIO();
+  const thumbnailPath = filePath + '_thumb.jpg';
 
-  try {
-    const thumbnailPath = filePath + '_thumb.jpg';
+  // Ошибки чтения изображения не подавляем: BullMQ должен иметь
+  // возможность повторить обработку.
+  await sharp(filePath)
+    .resize(300, 300, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 80 })
+    .toFile(thumbnailPath);
 
-    // Создаём превью для интерфейса проверки.
-    await sharp(filePath)
-      .resize(300, 300, { fit: 'inside', withoutEnlargement: true })
-      .jpeg({ quality: 80 })
-      .toFile(thumbnailPath);
+  const { data, info } = await sharp(filePath)
+    .rotate()
+    .resize(1000, 1000, {
+      fit: 'inside',
+      withoutEnlargement: true
+    })
+    .toColourspace('srgb')
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
 
-    let status: 'READY' | 'NEEDS_RESCAN' = 'NEEDS_RESCAN';
-    let qrData: string | null = null;
-    let submission: { id: string } | null = null;
+  const pixels = new Uint8ClampedArray(
+    data.buffer,
+    data.byteOffset,
+    data.byteLength
+  );
 
-    try {
-      // Уменьшаем изображение перед распознаванием QR.
-      const { data, info } = await sharp(filePath)
-        .rotate()
-        .resize(1000, 1000, {
-          fit: 'inside',
-          withoutEnlargement: true
-        })
-        .toColourspace('srgb')
-        .ensureAlpha()
-        .raw()
-        .toBuffer({ resolveWithObject: true });
+  const code = jsQR(pixels, info.width, info.height);
+  const qrData = code?.data ?? null;
+  const match = qrData
+    ? /^BLANK:(\d{5})$/.exec(qrData.trim())
+    : null;
+  const blankCode = match?.[1] ?? null;
 
-      const pixels = new Uint8ClampedArray(
-        data.buffer,
-        data.byteOffset,
-        data.byteLength
-      );
+  if (qrData && !blankCode) {
+    console.warn('QR имеет неподдерживаемый формат:', qrData);
+  }
 
-      const code = jsQR(pixels, info.width, info.height);
+  if (!qrData) {
+    console.warn('QR-код не распознан:', imageId);
+  }
 
-      if (code?.data) {
-        qrData = code.data;
+  const result = await prisma.$transaction(async (tx) => {
+    let submissionId: string | undefined;
+    let newSubmission: {
+      id: string;
+      task: unknown;
+      team: unknown;
+    } | null = null;
 
-        // Поддерживаем новый короткий формат BLANK:12345.
-        const match = /^BLANK:(\d{5})$/.exec(code.data.trim());
+    if (blankCode) {
+      // Проверяем существующую заявку прежде, чем создавать новую.
+      // Это делает повторную обработку одного imageId идемпотентной.
+      const existing = await tx.submission.findUnique({
+        where: { imageId },
+        include: { task: true, team: true }
+      });
 
-        if (match) {
-          const blankCode = match[1];
+      if (existing) {
+        submissionId = existing.id;
+      } else {
+        const blank = await tx.printedBlank.findUnique({
+          where: { code: blankCode },
+          include: { task: true, team: true }
+        });
 
-          const blank = await prisma.printedBlank.findUnique({
-            where: { code: blankCode },
+        if (blank) {
+          const created = await tx.submission.create({
+            data: {
+              taskId: blank.taskId,
+              teamId: blank.teamId,
+              multiplier: blank.multiplier,
+              status: 'PENDING_REVIEW',
+              imageId
+            },
             include: { task: true, team: true }
           });
 
-          if (blank) {
-            submission = await prisma.submission.create({
-              data: {
-                taskId: blank.taskId,
-                teamId: blank.teamId,
-                multiplier: blank.multiplier,
-                status: 'PENDING_REVIEW',
-                imageId
-              },
-              select: { id: true }
-            });
+          submissionId = created.id;
+          newSubmission = {
+            id: created.id,
+            task: created.task,
+            team: created.team
+          };
 
-            status = 'READY';
-
-            console.log(
-              `QR распознан: ${blank.code}, задача ${blank.task.code ?? blank.taskId}, команда ${blank.team.name}, ×${blank.multiplier}`
-            );
-
-            io.emit('new_submission', {
-              ...submission,
-              task: blank.task,
-              team: blank.team
-            });
-          } else {
-            console.warn(`QR-код не найден в базе: ${blankCode}`);
-          }
+          console.log(
+            `QR распознан: ${blank.code}, задача ${blank.task.code ?? blank.taskId}, команда ${blank.team.name}, ×${blank.multiplier}`
+          );
         } else {
-          console.warn('QR имеет неподдерживаемый формат:', code.data);
+          console.warn(`QR-код не найден в базе: ${blankCode}`);
         }
       }
-    } catch (qrError) {
-      console.error(
-        'Ошибка распознавания или сохранения результата QR:',
-        qrError instanceof Error ? qrError.message : qrError
-      );
     }
 
-    await prisma.blankImage.update({
+    const status = submissionId ? 'READY' : 'NEEDS_RESCAN';
+
+    // Обновление статуса и создание заявки входят в одну транзакцию.
+    // Если любое действие завершится ошибкой, транзакция откатится.
+    await tx.blankImage.update({
       where: { id: imageId },
       data: {
         status,
@@ -102,23 +112,18 @@ export async function processImage(imageId: string, filePath: string) {
       }
     });
 
-    io.emit('image_processed', {
-      imageId,
-      status: status.toLowerCase(),
-      submissionId: submission?.id,
-      qrData
-    });
-  } catch (err) {
-    console.error('Критическая ошибка обработки изображения:', err);
+    return { status, submissionId, newSubmission };
+  });
 
-    await prisma.blankImage.update({
-      where: { id: imageId },
-      data: { status: 'FAILED' }
-    });
-
-    io.emit('image_processed', {
-      imageId,
-      status: 'failed'
-    });
+  // События отправляем только после успешного коммита.
+  if (result.newSubmission) {
+    io.emit('new_submission', result.newSubmission);
   }
+
+  io.emit('image_processed', {
+    imageId,
+    status: result.status.toLowerCase(),
+    submissionId: result.submissionId,
+    qrData
+  });
 }

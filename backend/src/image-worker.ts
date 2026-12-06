@@ -10,6 +10,7 @@ import { Worker } from 'bullmq';
 
 import { initSocket } from './config/socket';
 import { processImage } from './services/image.service';
+import { recoverProcessingImages } from './services/image.queue';
 import uploadRoutes from './routes/upload.routes';
 
 // dotenv.config();
@@ -77,6 +78,10 @@ const worker = new Worker(
   }
 );
 
+void recoverProcessingImages();
+const recoveryTimer = setInterval(() => {
+  void recoverProcessingImages();
+}, 10000);
 worker.on('completed', (job) => {
   console.log(`Задача ${job.id} завершена`);
 });
@@ -92,6 +97,7 @@ server.listen(PORT, () => {
 });
 
 async function shutdown() {
+  clearInterval(recoveryTimer);
   await worker.close();
   await connection.quit();
   server.close(() => process.exit(0));
