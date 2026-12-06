@@ -2,6 +2,7 @@
 import prisma from '../config/database';
 import { getIO } from '../config/socket';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
+import { invalidateScoreboardCache } from './scoreboard.routes';
 
 const router = Router();
 

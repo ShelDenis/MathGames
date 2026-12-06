@@ -4,6 +4,7 @@ import { getIO } from '../config/socket';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
 import { scoreSubmissionSchema } from '../schemas/validation';
 import { z } from 'zod';
+import { invalidateScoreboardCache } from './scoreboard.routes';
 
 const router = Router();
 
@@ -49,26 +50,37 @@ router.get('/scoreboard', async (req: Request, res: Response) => {
   res.json(submissions);
 });
 
-// Р’С‹СЃС‚Р°РІРёС‚СЊ Р±Р°Р»Р»С‹ (РґР»СЏ Р¶СЋСЂРё)
-// РџСѓС‚СЊ Р±СѓРґРµС‚: POST /api/submissions/:id/score
 router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (req: AuthRequest, res: Response) => {
   try {
-    const data = scoreSubmissionSchema.parse(req.body);
-    const submission = await prisma.submission.update({
-      where: { id: String(req.params.id) },
-      data: { points: data.points, status: 'SCORED' },
-      include: { task: true, team: true },
-    });
+    const { points } = req.body;
     
-    // РСЃРїРѕР»СЊР·СѓРµРј getIO() РІРјРµСЃС‚Рѕ РіР»РѕР±Р°Р»СЊРЅРѕРіРѕ io
-    getIO().emit('scoreboard_updated', submission);
+    const submission = await prisma.submission.update({
+      where: { id: req.params.id },
+      data: { 
+        points, 
+        status: 'SCORED'
+      },
+      include: { 
+        task: true,
+        team: true 
+      }
+    });
+
+    // 🚀 Инвалидируем кеш табло для этого турнира
+    if (submission.task?.tournamentId) {
+      invalidateScoreboardCache(submission.task.tournamentId);
+    }
+
+    // Отправляем событие обновления табло
+    getIO().emit('scoreboard_updated', {
+      tournamentId: submission.task?.tournamentId,
+      submissionId: submission.id
+    });
+
     res.json(submission);
   } catch (error) {
-    if (error instanceof z.ZodError) {
-      return res.status(400).json({ error: 'РћС€РёР±РєР° РІР°Р»РёРґР°С†РёРё', details: error.issues });
-    }
-    console.error('РћС€РёР±РєР° РІС‹СЃС‚Р°РІР»РµРЅРёСЏ Р±Р°Р»Р»РѕРІ:', error);
-    res.status(500).json({ error: 'РћС€РёР±РєР° РІС‹СЃС‚Р°РІР»РµРЅРёСЏ Р±Р°Р»Р»РѕРІ' });
+    console.error('Ошибка выставления баллов:', error);
+    res.status(500).json({ error: 'Ошибка выставления баллов' });
   }
 });
 

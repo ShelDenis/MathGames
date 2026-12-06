@@ -157,7 +157,10 @@ const loadScoreboard = async (force = false) => {
       headers['If-None-Match'] = etag
     }
 
-    const response = await axios.get(`${API_URL}/scoreboard`, { headers })
+    const response = await axios.get(
+        `${API_URL}/scoreboard?tournamentId=${selectedTournamentId.value}`,
+        { headers }
+      )
 
     if (!isMounted) return // 🛡️
 
