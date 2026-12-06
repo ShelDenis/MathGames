@@ -1,4 +1,3 @@
-
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
@@ -14,6 +13,19 @@ import { processImage } from './services/image.service';
 import uploadRoutes from './routes/upload.routes';
 
 // dotenv.config();
+
+const WORKER_INSTANCE_ID = process.env.WORKER_INSTANCE_ID || 'default';
+const MAX_WORKER_INSTANCES = 1;
+const requestedReplicas = parseInt(process.env.WORKER_REPLICAS || '1', 10);
+
+if (isNaN(requestedReplicas) || requestedReplicas > MAX_WORKER_INSTANCES) {
+  console.error('❌ ОШИБКА: Image Worker не поддерживает несколько реплик с локальным хранилищем!');
+  console.error('   Установите WORKER_REPLICAS=1 в backend/.env');
+  console.error('   Или настройте общее хранилище (S3/NFS) для нескольких реплик.');
+  process.exit(1);
+}
+
+console.log(`✅ Проверка реплик пройдена: запрошено ${requestedReplicas}, максимум ${MAX_WORKER_INSTANCES}`);
 
 const app = express();
 const server = http.createServer(app);
@@ -49,6 +61,11 @@ const worker = new Worker(
   'image-processing',
   async (job) => {
     console.log(`Обрабатываем изображение ${job.data.imageId}`);
+
+    // 🚨 Проверка: файл должен существовать на локальном диске
+    if (!fs.existsSync(job.data.filePath)) {
+      throw new Error(`Файл не найден: ${job.data.filePath}. Возможно, обработка попала на другую реплику.`);
+    }
 
     await processImage(job.data.imageId, job.data.filePath);
 

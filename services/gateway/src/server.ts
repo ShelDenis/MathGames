@@ -68,13 +68,29 @@ const authProxy = createProxyMiddleware({
   on: { error: onError('auth') },
 });
 
-// 2) Загрузка фото и сами файлы -> Image Worker (по кругу)
+if (config.imageWorkerUrls.length > 1) {
+  console.error('❌ Gateway: Image Worker не поддерживает несколько реплик с локальным хранилищем!');
+  console.error('   Оставьте только один URL в config.imageWorkerUrls');
+  console.error('   Для нескольких реплик настройте общее хранилище (S3/NFS)');
+  process.exit(1);
+}
+
+const IMAGE_WORKER_URL = config.imageWorkerUrls[0];
+
+console.log(`✅ Image Worker: ${IMAGE_WORKER_URL} (локальное хранилище, 1 реплика)`);
+
 const imageProxy = createProxyMiddleware({
-  target: config.imageWorkerUrls[0],
-  router: () => imageBalancer.next(),
+  target: IMAGE_WORKER_URL,  // ← Всегда на одну и ту же реплику
   pathFilter: (path) => path.startsWith('/api/upload') || path.startsWith('/uploads'),
   changeOrigin: true,
-  on: { error: onError('image-worker', imageBalancer) },
+  on: {
+    error: (err, req, res) => {
+      console.error(`[image-worker] Ошибка прокси:`, err.message);
+      if (res && !res.headersSent) {
+        res.status(502).json({ error: 'Image Worker недоступен' });
+      }
+    },
+  },
 });
 
 // 3) Socket.IO (в том числе WebSocket) -> Image Worker (всегда первый адрес)

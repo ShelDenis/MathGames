@@ -19,7 +19,9 @@
     
     "clean": "rm -rf services/auth/node_modules services/core/node_modules services/gateway/node_modules backend/node_modules frontend/node_modules node_modules",
 
-    "db:prepare": "npm --prefix services/auth run db:check && npm --prefix services/auth run db:push && npm --prefix services/core run db:check && npm --prefix services/core run db:push && npm --prefix backend run db:check && npm --prefix backend run db:push"
+    "db:prepare": "npm --prefix services/auth run db:check && npm --prefix services/auth run db:push && npm --prefix services/core run db:check && npm --prefix services/core run db:push && npm --prefix backend run db:check && npm --prefix backend run db:push",
+
+    "dev:worker:replica": "echo '❌ Image Worker не поддерживает реплики с локальным хранилищем!' && exit 1"
   },
   "devDependencies": {
     "concurrently": "^8.2.2"
