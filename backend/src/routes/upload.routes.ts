@@ -2,9 +2,9 @@ import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import prisma from '../config/database';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
-import { processImage } from '../services/image.service';
+// import { processImage } from '../services/image.service';
+import { enqueueImage } from '../services/image.queue';
 
 const router = Router();
 
@@ -45,23 +45,56 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(400).json({ error: 'Файл не загружен' });
     }
 
-    // Создаём запись о загруженном изображении
-    const blankImage = await prisma.blankImage.create({
-      data: {
-        filePath: req.file.filename,
-        status: 'PROCESSING',
-        uploadedBy: req.user!.id,
+    const coreUrl = (process.env.CORE_SERVICE_URL ?? 'http://localhost:3003').replace(/\/$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
+    if (!internalSecret) {
+      fs.unlink(req.file.path, () => undefined);
+      return res.status(503).json({ error: 'Не настроен ключ взаимодействия с Core Service' });
+    }
+
+    // Запись BlankImage создаёт Core через внутренний API. Worker не подключается
+    // к БД Core и не имеет Prisma-модели Submission.
+    const registration = await fetch(`${coreUrl}/api/internal/images`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-internal-service-secret': internalSecret,
       },
+      body: JSON.stringify({ filePath: req.file.filename, uploadedBy: req.user!.id }),
+      signal: AbortSignal.timeout(5000),
     });
+    if (!registration.ok) {
+      fs.unlink(req.file.path, () => undefined);
+      return res.status(503).json({ error: 'Core Service не смог зарегистрировать изображение' });
+    }
+    const blankImage = await registration.json() as { id: string };
 
-    // Асинхронная обработка изображения
-    processImage(blankImage.id, req.file.path);
+    try {
+      await enqueueImage({
+        imageId: blankImage.id,
+        filePath: req.file.path,
+        uploadedById: req.user!.id,
+      });
+    } catch (queueError) {
+      console.error('Не удалось добавить изображение в очередь:', queueError);
+      await fetch(`${coreUrl}/api/internal/images/${encodeURIComponent(blankImage.id)}/processed`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-service-secret': internalSecret,
+        },
+        body: JSON.stringify({ status: 'FAILED' }),
+        signal: AbortSignal.timeout(2000),
+      }).catch(() => undefined);
+      return res.status(503).json({ error: 'Очередь обработки изображений недоступна' });
+    }
 
-    res.json({
+    return res.json({
       success: true,
       imageId: blankImage.id,
-      message: 'Загружено, обрабатывается'
+      message: 'Изображение добавлено в очередь обработки',
     });
+
   } catch (error) {
     console.error('Ошибка загрузки:', error);
     res.status(500).json({ error: 'Ошибка загрузки файла' });
