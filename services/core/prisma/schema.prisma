@@ -7,28 +7,8 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-// ============ ПОЛЬЗОВАТЕЛИ И РОЛИ ============
-
-enum Role {
-  ADMIN
-  JURY
-  REPRESENTATIVE
-  COMPOSER
-  STUDENT
-}
-
-model User {
-  id        String   @id @default(uuid())
-  email     String   @unique
-  password  String
-  name      String
-  role      Role     @default(STUDENT)
-  teamId    String?
-  team      Team?    @relation(fields: [teamId], references: [id], onDelete: SetNull)
-  createdAt DateTime @default(now())
-
-  @@map("users")
-}
+// ============ ЧЛЕНСТВО В КОМАНДАХ ============
+// Пользовательские данные принадлежат Auth Service. Здесь хранится только внешний userId.
 
 // ============ ТУРНИРЫ И КОМАНДЫ ============
 
@@ -58,13 +38,26 @@ model Team {
   name         String
   tournamentId String
   tournament   Tournament @relation(fields: [tournamentId], references: [id], onDelete: Cascade)
-  members      User[]
+  members      TeamMember[]
   createdAt    DateTime   @default(now())
 
   submissions   Submission[]
   printedBlanks PrintedBlank[]
 
   @@map("teams")
+}
+
+model TeamMember {
+  id        String   @id @default(uuid())
+  teamId    String
+  userId    String
+  createdAt DateTime @default(now())
+
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@unique([teamId, userId])
+  @@index([userId])
+  @@map("team_members")
 }
 
 // ============ ЗАДАЧИ ============

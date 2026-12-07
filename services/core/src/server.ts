@@ -1,10 +1,10 @@
 
-import dotenv from 'dotenv';
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
 import prisma from './config/database';
-import { initSocket } from './config/socket';
+import internalRoutes from './routes/internal.routes';
 
 import tasksRoutes from './routes/tasks.routes';
 import teamsRoutes from './routes/teams.routes';
@@ -14,7 +14,6 @@ import appealsRoutes from './routes/appeals.routes';
 import scoreboardRoutes from './routes/scoreboard.routes';
 import blanksRoutes from './routes/blanks.routes';
 
-dotenv.config();
 
 const app = express();
 app.disable('x-powered-by');
@@ -35,6 +34,7 @@ app.get('/api/health', async (_req, res) => {
   }
 });
 
+app.use('/api/internal', internalRoutes);
 app.use('/api/tasks', tasksRoutes);
 app.use('/api/teams', teamsRoutes);
 app.use('/api/tournaments', tournamentsRoutes);
@@ -44,7 +44,6 @@ app.use('/api/scoreboard', scoreboardRoutes);
 app.use('/api/blanks', blanksRoutes);
 
 const server = http.createServer(app);
-initSocket(server);
 
 const PORT = Number(process.env.PORT ?? 3003);
 

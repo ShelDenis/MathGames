@@ -1,4 +1,4 @@
-﻿import { Router, Request, Response } from 'express';
+import { Router, Request, Response } from 'express';
 import prisma from '../config/database';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
 import { createTournamentSchema, createTeamSchema } from '../schemas/validation';
@@ -102,11 +102,40 @@ router.post('/:tournamentId/teams', authMiddleware, requireRole('ADMIN'), async 
 
 // POST /api/tournaments/:tournamentId/teams/:teamId/members/:userId - РґРѕР±Р°РІРёС‚СЊ СѓС‡Р°СЃС‚РЅРёРєР°
 router.post('/:tournamentId/teams/:teamId/members/:userId', authMiddleware, requireRole('ADMIN'), async (req: Request, res: Response) => {
-  const user = await prisma.user.update({
-    where: { id: String(req.params.userId) },
-    data: { teamId: String(req.params.teamId) },
-  });
-  res.json(user);
+  try {
+    const tournamentId = String(req.params.tournamentId);
+    const teamId = String(req.params.teamId);
+    const userId = String(req.params.userId);
+
+    const team = await prisma.team.findFirst({ where: { id: teamId, tournamentId } });
+    if (!team) return res.status(404).json({ error: 'Команда не найдена в указанном турнире' });
+
+    const authUrl = (process.env.AUTH_SERVICE_URL ?? 'http://localhost:3002').replace(/\/$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
+    if (!internalSecret) return res.status(503).json({ error: 'Не настроен ключ взаимодействия с Auth Service' });
+
+    const authResponse = await fetch(`${authUrl}/api/auth/internal/users/${encodeURIComponent(userId)}`, {
+      headers: { 'x-internal-service-secret': internalSecret },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (authResponse.status === 404) return res.status(404).json({ error: 'Пользователь не найден в Auth Service' });
+    if (!authResponse.ok) return res.status(503).json({ error: 'Auth Service временно недоступен' });
+
+    const authUser = await authResponse.json() as { id: string; role: string };
+    if (authUser.role !== 'STUDENT') {
+      return res.status(400).json({ error: 'В команду можно добавлять только учеников' });
+    }
+
+    const membership = await prisma.teamMember.upsert({
+      where: { teamId_userId: { teamId, userId } },
+      update: {},
+      create: { teamId, userId },
+    });
+    return res.status(200).json(membership);
+  } catch (error) {
+    console.error('Ошибка добавления участника в команду:', error);
+    return res.status(500).json({ error: 'Не удалось добавить участника в команду' });
+  }
 });
 
 export default router;

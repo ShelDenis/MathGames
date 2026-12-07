@@ -1,6 +1,6 @@
-﻿import { Router, Request, Response } from 'express';
+import { Router, Request, Response } from 'express';
 import prisma from '../config/database';
-import { getIO } from '../config/socket';
+import { publishGatewayEvent } from '../services/gateway-events';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
 import { invalidateScoreboardCache } from './scoreboard.routes';
 
@@ -48,7 +48,8 @@ router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async 
       include: { task: true, team: true, appeal: true },
     });
     
-    getIO().emit('scoreboard_updated', updatedSubmission);
+    await publishGatewayEvent('scoreboard_updated', updatedSubmission);
+    await publishGatewayEvent('appeal_resolved', updatedSubmission);
     res.json(appeal);
   } catch (error) {
     console.error('РћС€РёР±РєР° СЂР°СЃСЃРјРѕС‚СЂРµРЅРёСЏ Р°РїРµР»Р»СЏС†РёРё:', error);

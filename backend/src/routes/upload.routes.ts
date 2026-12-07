@@ -2,7 +2,6 @@ import { Router, Request, Response } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import prisma from '../config/database';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
 // import { processImage } from '../services/image.service';
 import { enqueueImage } from '../services/image.queue';
@@ -46,80 +45,60 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(400).json({ error: 'Файл не загружен' });
     }
 
-    const key = req.get('Idempotency-Key')?.trim();
-    if (!key || key.length > 200) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
-      return res.status(400).json({ error: 'Требуется корректный Idempotency-Key' });
+    const coreUrl = (process.env.CORE_SERVICE_URL ?? 'http://localhost:3003').replace(/\/$/, '');
+    const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
+    if (!internalSecret) {
+      fs.unlink(req.file.path, () => undefined);
+      return res.status(503).json({ error: 'Не настроен ключ взаимодействия с Core Service' });
     }
 
-    const uploadedBy = req.user!.id;
-    const existing = await prisma.blankImage.findUnique({
-      where: {
-        uploadedBy_idempotencyKey: {
-          uploadedBy,
-          idempotencyKey: key
-        }
-      }
+    // Запись BlankImage создаёт Core через внутренний API. Worker не подключается
+    // к БД Core и не имеет Prisma-модели Submission.
+    const registration = await fetch(`${coreUrl}/api/internal/images`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-internal-service-secret': internalSecret,
+      },
+      body: JSON.stringify({ filePath: req.file.filename, uploadedBy: req.user!.id }),
+      signal: AbortSignal.timeout(5000),
     });
-
-    if (existing) {
-      await fs.promises.unlink(req.file.path).catch(() => undefined);
-
-      try {
-        await enqueueImage({
-          imageId: existing.id,
-          filePath: path.join(uploadDir, existing.filePath),
-          uploadedById: uploadedBy
-        });
-      } catch (queueError) {
-        console.error('Не удалось восстановить задание очереди:', queueError);
-        return res.status(503).json({
-          error: 'Очередь временно недоступна',
-          imageId: existing.id,
-          retryable: true
-        });
-      }
-
-      return res.json({
-        success: true,
-        imageId: existing.id,
-        message: 'Повторный запрос: используется существующее изображение'
-      });
+    if (!registration.ok) {
+      fs.unlink(req.file.path, () => undefined);
+      return res.status(503).json({ error: 'Core Service не смог зарегистрировать изображение' });
     }
-
-    const blankImage = await prisma.blankImage.create({
-      data: {
-        filePath: req.file.filename,
-        status: 'PROCESSING',
-        uploadedBy,
-        idempotencyKey: key
-      }
-    });
+    const blankImage = await registration.json() as { id: string };
 
     try {
       await enqueueImage({
         imageId: blankImage.id,
         filePath: req.file.path,
-        uploadedById: uploadedBy
+        uploadedById: req.user!.id,
       });
     } catch (queueError) {
-      // Не ставим FAILED: запись должна быть восстановлена после сбоя Redis.
       console.error('Не удалось добавить изображение в очередь:', queueError);
-      return res.status(503).json({
-        error: 'Очередь временно недоступна',
-        imageId: blankImage.id,
-        retryable: true
-      });
+      await fetch(`${coreUrl}/api/internal/images/${encodeURIComponent(blankImage.id)}/processed`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-service-secret': internalSecret,
+        },
+        body: JSON.stringify({ status: 'FAILED' }),
+        signal: AbortSignal.timeout(2000),
+      }).catch(() => undefined);
+      return res.status(503).json({ error: 'Очередь обработки изображений недоступна' });
     }
 
     return res.json({
       success: true,
       imageId: blankImage.id,
-      message: 'Изображение добавлено в очередь обработки'
+      message: 'Изображение добавлено в очередь обработки',
     });
+
   } catch (error) {
     console.error('Ошибка загрузки:', error);
-    return res.status(500).json({ error: 'Ошибка загрузки файла' });
+    res.status(500).json({ error: 'Ошибка загрузки файла' });
   }
 });
+
 export default router;

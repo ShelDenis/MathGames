@@ -2,6 +2,8 @@ import { config } from './config'; // первым: читает .env
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
+import { timingSafeEqual } from 'crypto';
+import { Server as SocketServer } from 'socket.io';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import { roundRobin, Balancer } from './balancer';
 import { authenticate, requestLogger } from './middleware';
@@ -39,6 +41,27 @@ app.get('/api/health/all', async (_req, res) => {
   );
   const allOk = services.every((s) => s.ok);
   res.status(allOk ? 200 : 503).json({ status: allOk ? 'ok' : 'degraded', services });
+});
+
+// ---------- Внутренние события и единый Socket.IO ----------
+const internalEventsSecret = process.env.INTERNAL_EVENTS_SECRET ?? '';
+const allowedEvents = new Set([
+  'new_submission', 'image_processed', 'scoreboard_updated', 'new_appeal', 'appeal_resolved',
+]);
+
+app.post('/internal/events', express.json({ limit: '256kb' }), (req, res) => {
+  const supplied = req.header('x-internal-events-secret') ?? '';
+  const a = Buffer.from(internalEventsSecret);
+  const b = Buffer.from(supplied);
+  const authorized = internalEventsSecret.length > 0 && a.length === b.length && timingSafeEqual(a, b);
+  if (!authorized) return res.status(401).json({ error: 'Недействительный внутренний ключ' });
+
+  const { event, payload } = req.body as { event?: string; payload?: unknown };
+  if (!event || !allowedEvents.has(event)) {
+    return res.status(400).json({ error: 'Неизвестный тип события' });
+  }
+  io.emit(event, payload);
+  return res.status(202).json({ accepted: true, event });
 });
 
 // ---------- Проверка JWT ----------
@@ -93,15 +116,6 @@ const imageProxy = createProxyMiddleware({
   },
 });
 
-// 3) Socket.IO (в том числе WebSocket) -> Image Worker (всегда первый адрес)
-const socketProxy = createProxyMiddleware({
-  target: config.imageWorkerUrls[0],
-  pathFilter: '/socket.io',
-  ws: true,
-  changeOrigin: true,
-  on: { error: onError('image-worker') },
-});
-
 // 4) Всё остальное под /api -> Core Service (по кругу)
 const coreProxy = createProxyMiddleware({
   target: config.coreUrls[0],
@@ -113,7 +127,6 @@ const coreProxy = createProxyMiddleware({
 
 app.use(authProxy);
 app.use(imageProxy);
-app.use(socketProxy);
 app.use(coreProxy);
 
 app.use((_req, res) => {
@@ -121,14 +134,23 @@ app.use((_req, res) => {
 });
 
 const server = http.createServer(app);
-// Без этой строки WebSocket-соединения Socket.IO не пройдут через Gateway
-server.on('upgrade', socketProxy.upgrade!);
+const io = new SocketServer(server, {
+  cors: {
+    origin: config.corsOrigin === '*' ? true : config.corsOrigin.split(','),
+    methods: ['GET', 'POST'],
+  },
+});
+io.on('connection', (socket) => {
+  console.log(`[socket.io] клиент подключён: ${socket.id}`);
+  socket.on('disconnect', () => console.log(`[socket.io] клиент отключён: ${socket.id}`));
+});
 
 server.listen(config.port, () => {
   console.log(`✅ API Gateway запущен: http://localhost:${config.port}`);
   console.log(`   auth         -> ${config.authUrl}`);
   console.log(`   core         -> ${config.coreUrls.join(', ')}`);
   console.log(`   image-worker -> ${config.imageWorkerUrls.join(', ')}`);
+  console.log('   Socket.IO    -> Gateway (единая точка realtime-событий)');
 });
 
 const shutdown = () => {

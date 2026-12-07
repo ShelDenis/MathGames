@@ -1,6 +1,6 @@
-﻿import { Router, Request, Response } from 'express';
+import { Router, Request, Response } from 'express';
 import prisma from '../config/database';
-import { getIO } from '../config/socket';
+import { publishGatewayEvent } from '../services/gateway-events';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
 import { scoreSubmissionSchema } from '../schemas/validation';
 import { z } from 'zod';
@@ -72,7 +72,7 @@ router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (r
     }
 
     // Отправляем событие обновления табло
-    getIO().emit('scoreboard_updated', {
+    await publishGatewayEvent('scoreboard_updated', {
       tournamentId: submission.task?.tournamentId,
       submissionId: submission.id
     });
@@ -101,7 +101,7 @@ router.post('/:id/appeal', authMiddleware, requireRole('STUDENT', 'ADMIN'), asyn
       include: { submission: { include: { task: true, team: true, image: true } } },
     });
 
-    getIO().emit('new_appeal', appeal);
+    await publishGatewayEvent('new_appeal', appeal);
     res.status(201).json(appeal);
   } catch (error) {
     console.error('РћС€РёР±РєР° РїРѕРґР°С‡Рё Р°РїРµР»Р»СЏС†РёРё:', error);

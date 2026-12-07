@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { z } from 'zod';
+import { timingSafeEqual } from 'crypto';
 import prisma from './db';
 import { env } from './env';
 import {
@@ -16,6 +17,27 @@ const router = Router();
 
 const validationError = (res: Response, error: z.ZodError) =>
   res.status(400).json({ error: 'Ошибка валидации', details: error.issues });
+
+
+// Внутренний endpoint: Core проверяет пользователя через Auth API,
+// не обращаясь напрямую к базе данных Auth.
+router.get('/internal/users/:id', async (req: Request, res: Response) => {
+  const expected = env.INTERNAL_SERVICE_SECRET;
+  const supplied = req.header('x-internal-service-secret') ?? '';
+  const expectedBuffer = Buffer.from(expected);
+  const suppliedBuffer = Buffer.from(supplied);
+  const authorized = expected.length > 0 && expectedBuffer.length === suppliedBuffer.length
+    && timingSafeEqual(expectedBuffer, suppliedBuffer);
+
+  if (!authorized) return res.status(401).json({ error: 'Недействительный внутренний ключ' });
+
+  const user = await prisma.user.findUnique({
+    where: { id: String(req.params.id) },
+    select: { id: true, name: true, email: true, role: true },
+  });
+  if (!user) return res.status(404).json({ error: 'Пользователь не найден' });
+  res.json(user);
+});
 
 // POST /api/auth/register
 router.post('/register', async (req: Request, res: Response) => {
@@ -84,7 +106,7 @@ router.post('/login', async (req: Request, res: Response) => {
 router.get('/me', authMiddleware, async (req: AuthRequest, res: Response) => {
   const user = await prisma.user.findUnique({
     where: { id: req.user!.id },
-    select: { id: true, email: true, name: true, role: true, teamId: true },
+    select: { id: true, email: true, name: true, role: true },
   });
   if (!user) {
     return res.status(404).json({ error: 'Пользователь не найден' });

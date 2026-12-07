@@ -4,24 +4,20 @@ const prisma = new PrismaClient();
 
 async function check() {
   try {
-    // Пытаемся найти таблицу tournaments — её НЕ должно быть в базе Auth
-    const result = await prisma.$queryRaw`
-      SELECT EXISTS (
-        SELECT FROM information_schema.tables 
-        WHERE table_name = 'tournaments'
-      ) as exists;
-    ` as any[];
+    const result = await prisma.$queryRaw<Array<{ database: string }>>`
+      SELECT current_database() AS database
+    `;
 
-    if (result[0]?.exists) {
-      console.error('❌ ОШИБКА: Auth Service подключён к базе Core!');
+    if (result[0]?.database !== 'mathgames_auth') {
+      console.error('❌ Auth Service подключён не к базе mathgames_auth.');
+      console.error(`   Сейчас: ${result[0]?.database ?? 'неизвестно'}`);
       console.error('   Проверьте DATABASE_URL в services/auth/.env');
-      console.error('   Должно быть: .../mathgames_auth');
       process.exit(1);
     }
 
-    console.log('✅ Auth Service подключён к правильной базе');
-  } catch (e) {
-    console.error('❌ Не удалось подключиться к базе:', e);
+    console.log('✅ Auth Service подключён к базе mathgames_auth');
+  } catch (error) {
+    console.error('❌ Не удалось подключиться к базе Auth:', error);
     process.exit(1);
   } finally {
     await prisma.$disconnect();

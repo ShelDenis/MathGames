@@ -93,13 +93,11 @@ model BlankImage {
   thumbnailPath String?
   status        ImageStatus @default(UPLOADED)
   qrData        String?
-  uploadedBy     String
-  idempotencyKey String?
-  createdAt      DateTime    @default(now())
+  uploadedBy    String
+  createdAt     DateTime    @default(now())
 
   submission Submission?
 
-  @@unique([uploadedBy, idempotencyKey])
   @@map("blank_images")
 }
 

@@ -17,4 +17,5 @@ export const env = {
   JWT_SECRET: required('JWT_SECRET'),
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN ?? '7d',
   ALLOW_ROLE_SELECTION: (process.env.ALLOW_ROLE_SELECTION ?? 'true') === 'true',
+  INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET ?? '',
 };

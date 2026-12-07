@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express';
 import prisma from '../config/database';
 import { getIO } from '../config/socket';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
+import { invalidateScoreboardCache } from './scoreboard.routes';
 
 const router = Router();
 
@@ -37,7 +38,7 @@ router.post('/:id/appeal', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'
     const existingAppeal = await prisma.appeal.findFirst({
       where: { 
         submissionId: submission.id,
-        status: 'PENDING'
+        status: { in: ['PENDING', 'APPEALED'] }
       }
     });
 
@@ -62,6 +63,11 @@ router.post('/:id/appeal', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'
       where: { id: submission.id },
       data: { status: 'APPEALED' }
     });
+
+    // 🚀 Инвалидируем кеш табло для этого турнира
+    if (submission.task?.tournamentId) {
+      invalidateScoreboardCache(submission.task.tournamentId);
+    }
 
     // Отправляем событие
     getIO().emit('new_appeal', {
@@ -140,6 +146,11 @@ router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async 
       where: { id: appeal.submissionId },
       include: { task: true, team: true, appeal: true },
     });
+
+    // 🚀 Инвалидируем кеш табло для этого турнира
+    if (appeal.submission.task?.tournamentId) {
+      invalidateScoreboardCache(appeal.submission.task.tournamentId);
+    }
 
     // Отправляем событие
     getIO().emit('appeal_resolved', {

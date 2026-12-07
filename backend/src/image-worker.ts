@@ -8,9 +8,7 @@ import fs from 'fs';
 import IORedis from 'ioredis';
 import { Worker } from 'bullmq';
 
-import { initSocket } from './config/socket';
-import { processImage } from './services/image.service';
-import { recoverProcessingImages } from './services/image.queue';
+import { markImageFailed, processImage } from './services/image.service';
 import uploadRoutes from './routes/upload.routes';
 
 // dotenv.config();
@@ -51,8 +49,6 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-initSocket(server);
-
 const connection = new IORedis(
   process.env.REDIS_URL ?? 'redis://127.0.0.1:6379',
   { maxRetriesPerRequest: null }
@@ -78,16 +74,17 @@ const worker = new Worker(
   }
 );
 
-void recoverProcessingImages();
-const recoveryTimer = setInterval(() => {
-  void recoverProcessingImages();
-}, 10000);
 worker.on('completed', (job) => {
   console.log(`Задача ${job.id} завершена`);
 });
 
 worker.on('failed', (job, error) => {
   console.error(`Ошибка задачи ${job?.id}:`, error.message);
+  if (job && job.attemptsMade >= Number(job.opts.attempts ?? 1)) {
+    void markImageFailed(job.data.imageId).catch((failure) => {
+      console.error(`Не удалось отметить изображение ${job.data.imageId} как FAILED:`, failure);
+    });
+  }
 });
 
 const PORT = Number(process.env.IMAGE_WORKER_PORT ?? 3004);
@@ -97,7 +94,6 @@ server.listen(PORT, () => {
 });
 
 async function shutdown() {
-  clearInterval(recoveryTimer);
   await worker.close();
   await connection.quit();
   server.close(() => process.exit(0));

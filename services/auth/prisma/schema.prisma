@@ -1,6 +1,5 @@
 // Схема Auth Service: только пользователи.
-// teamId — обычная строка БЕЗ связи с Team: команды живут в Core Service
-// (в микросервисах между разными БД внешних ключей не бывает).
+// Членство в командах хранится в Core Service, а не в Auth.
 
 generator client {
   provider = "prisma-client-js"
@@ -25,7 +24,6 @@ model User {
   password  String
   name      String
   role      Role     @default(STUDENT)
-  teamId    String?
   createdAt DateTime @default(now())
 
   @@map("users")

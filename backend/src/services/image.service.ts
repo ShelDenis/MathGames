@@ -1,15 +1,38 @@
-﻿import sharp from 'sharp';
+import sharp from 'sharp';
 import jsQR from 'jsqr';
 import path from 'path';
-import prisma from '../config/database';
-import { getIO } from '../config/socket';
+
+const coreUrl = (process.env.CORE_SERVICE_URL ?? 'http://localhost:3003').replace(/\/$/, '');
+const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
+
+async function reportToCore(imageId: string, payload: {
+  status: 'READY' | 'NEEDS_RESCAN' | 'FAILED';
+  thumbnailPath?: string | null;
+  qrData?: string | null;
+  blankCode?: string | null;
+}) {
+  if (!internalSecret) throw new Error('INTERNAL_SERVICE_SECRET не задан в backend/.env');
+  const response = await fetch(`${coreUrl}/api/internal/images/${encodeURIComponent(imageId)}/processed`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-internal-service-secret': internalSecret,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) {
+    const details = await response.text().catch(() => '');
+    throw new Error(`Core не сохранил результат обработки (HTTP ${response.status}): ${details}`);
+  }
+  return response.json() as Promise<{ imageId: string; status: string; submissionId: string | null }>;
+}
 
 export async function processImage(imageId: string, filePath: string) {
-  const io = getIO();
-  const thumbnailPath = filePath + '_thumb.jpg';
+  const thumbnailPath = `${filePath}_thumb.jpg`;
 
-  // Ошибки чтения изображения не подавляем: BullMQ должен иметь
-  // возможность повторить обработку.
+  // Ошибка файловой обработки или временная ошибка Core должна попасть в BullMQ,
+  // чтобы очередь выполнила повторную попытку, а не отметила задачу успешной.
   await sharp(filePath)
     .resize(300, 300, { fit: 'inside', withoutEnlargement: true })
     .jpeg({ quality: 80 })
@@ -17,113 +40,27 @@ export async function processImage(imageId: string, filePath: string) {
 
   const { data, info } = await sharp(filePath)
     .rotate()
-    .resize(1000, 1000, {
-      fit: 'inside',
-      withoutEnlargement: true
-    })
+    .resize(1000, 1000, { fit: 'inside', withoutEnlargement: true })
     .toColourspace('srgb')
     .ensureAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
 
-  const pixels = new Uint8ClampedArray(
-    data.buffer,
-    data.byteOffset,
-    data.byteLength
-  );
-
+  const pixels = new Uint8ClampedArray(data.buffer, data.byteOffset, data.byteLength);
   const code = jsQR(pixels, info.width, info.height);
-  const qrData = code?.data ?? null;
-  const match = qrData
-    ? /^BLANK:(\d{5})$/.exec(qrData.trim())
-    : null;
-  const blankCode = match?.[1] ?? null;
-
-  if (qrData && !blankCode) {
-    console.warn('QR имеет неподдерживаемый формат:', qrData);
-  }
-
-  if (!qrData) {
-    console.warn('QR-код не распознан:', imageId);
-  }
-
-  const result = await prisma.$transaction(async (tx) => {
-    let submissionId: string | undefined;
-    let newSubmission: {
-      id: string;
-      task: unknown;
-      team: unknown;
-    } | null = null;
-
-    if (blankCode) {
-      // Проверяем существующую заявку прежде, чем создавать новую.
-      // Это делает повторную обработку одного imageId идемпотентной.
-      const existing = await tx.submission.findUnique({
-        where: { imageId },
-        include: { task: true, team: true }
-      });
-
-      if (existing) {
-        submissionId = existing.id;
-      } else {
-        const blank = await tx.printedBlank.findUnique({
-          where: { code: blankCode },
-          include: { task: true, team: true }
-        });
-
-        if (blank) {
-          const created = await tx.submission.create({
-            data: {
-              taskId: blank.taskId,
-              teamId: blank.teamId,
-              multiplier: blank.multiplier,
-              status: 'PENDING_REVIEW',
-              imageId
-            },
-            include: { task: true, team: true }
-          });
-
-          submissionId = created.id;
-          newSubmission = {
-            id: created.id,
-            task: created.task,
-            team: created.team
-          };
-
-          console.log(
-            `QR распознан: ${blank.code}, задача ${blank.task.code ?? blank.taskId}, команда ${blank.team.name}, ×${blank.multiplier}`
-          );
-        } else {
-          console.warn(`QR-код не найден в базе: ${blankCode}`);
-        }
-      }
-    }
-
-    const status = submissionId ? 'READY' : 'NEEDS_RESCAN';
-
-    // Обновление статуса и создание заявки входят в одну транзакцию.
-    // Если любое действие завершится ошибкой, транзакция откатится.
-    await tx.blankImage.update({
-      where: { id: imageId },
-      data: {
-        status,
-        thumbnailPath: path.basename(thumbnailPath),
-        qrData
-      }
-    });
-
-    return { status, submissionId, newSubmission };
+  const qrData = code?.data?.trim() ?? null;
+  const match = qrData ? /^BLANK:(\d{5})$/.exec(qrData) : null;
+  const result = await reportToCore(imageId, {
+    status: match ? 'READY' : 'NEEDS_RESCAN',
+    thumbnailPath: path.basename(thumbnailPath),
+    qrData,
+    blankCode: match?.[1] ?? null,
   });
 
-  // События отправляем только после успешного коммита.
-  if (result.newSubmission) {
-    io.emit('new_submission', result.newSubmission);
-  }
+  console.log(`Изображение ${imageId} обработано: ${result.status}; submission=${result.submissionId ?? 'нет'}`);
+  return result;
+}
 
-  io.emit('image_processed', {
-    imageId,
-    status: result.status.toLowerCase(),
-    submissionId: result.submissionId,
-    qrData
-  });
+export async function markImageFailed(imageId: string): Promise<void> {
+  await reportToCore(imageId, { status: 'FAILED' });
 }

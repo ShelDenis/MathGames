@@ -16,7 +16,6 @@ interface RecognizedData {
 }
 
 const selectedFile = ref<File | null>(null)
-const uploadRequestKey = ref('')
 const uploadStatus = ref<'idle' | 'uploading' | 'processing' | 'success' | 'error'>('idle')
 const statusMessage = ref('')
 const recognizedQr = ref<RecognizedData | null>(null)
@@ -26,7 +25,6 @@ const handleFileSelect = async (event: Event) => {
   const target = event.target as HTMLInputElement
   if (target.files && target.files[0]) {
     selectedFile.value = target.files[0]
-    uploadRequestKey.value = crypto.randomUUID()
     
     // 🚀 МГНОВЕННАЯ КЛИЕНТСКАЯ ПРОВЕРКА QR
     await checkQrOnClient(target.files[0])
@@ -116,8 +114,7 @@ const uploadImage = async () => {
 
     const response = await axios.post(`${API_URL}/upload`, formData, {
       headers: {
-        Authorization: token ? `Bearer ${token}` : '',
-        'Idempotency-Key': uploadRequestKey.value
+        Authorization: token ? `Bearer ${token}` : ''
       }
     })
 
@@ -166,7 +163,7 @@ const uploadImage = async () => {
 // })
 
 onMounted(() => {
-  socket = io('http://localhost:3004')
+  socket = io('http://localhost:3001')
 
   socket.on('image_processed', (data) => {
     // Игнорируем события от других изображений
