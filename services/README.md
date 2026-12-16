@@ -52,8 +52,9 @@
 | Queue   | `services/queue/.env`         | `REDIS_URL`, `WORKER_CONCURRENCY`                           |
 | Монолит (Core) | `backend/.env` (шаблон `backend/.env.example`) | `DATABASE_URL`, `JWT_SECRET`, `PORT=3003` |
 
-`ALLOW_ROLE_SELECTION=false` запрещает самостоятельную регистрацию с ролью, отличной от STUDENT:
-такие пользователи создаются только администратором (по его токену). Первого админа создаёт `npm run seed:auth`.
+`ALLOW_ROLE_SELECTION` (по умолчанию `false`) разрешает выбор REPRESENTATIVE/COMPOSER при публичной регистрации.
+Роли JURY и ADMIN публично выдать нельзя ни при каком значении флага — их создаёт только администратор
+(по своему токену) либо `npm run seed:auth` (первый админ).
 
 ## Команды (из корня репозитория)
 

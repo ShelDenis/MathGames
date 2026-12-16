@@ -13,6 +13,7 @@ import submissionsRoutes from './routes/submissions.routes';
 import appealsRoutes from './routes/appeals.routes';
 import scoreboardRoutes from './routes/scoreboard.routes';
 import blanksRoutes from './routes/blanks.routes';
+import imagesRoutes from './routes/images.routes';
 
 
 const app = express();
@@ -42,6 +43,7 @@ app.use('/api/submissions', submissionsRoutes);
 app.use('/api/appeals', appealsRoutes);
 app.use('/api/scoreboard', scoreboardRoutes);
 app.use('/api/blanks', blanksRoutes);
+app.use('/api/images', imagesRoutes);
 
 const server = http.createServer(app);
 

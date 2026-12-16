@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import http from 'http';
 import { timingSafeEqual } from 'crypto';
+import jwt, { JwtPayload } from 'jsonwebtoken';
 import { Server as SocketServer } from 'socket.io';
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import { roundRobin, Balancer } from './balancer';
@@ -49,6 +50,17 @@ const allowedEvents = new Set([
   'new_submission', 'image_processed', 'scoreboard_updated', 'new_appeal', 'appeal_resolved',
 ]);
 
+// Кому адресуются события: приватные данные решений и очереди жюри не уходят
+// анонимным зрителям и ученикам; табло остаётся публичным.
+// 'user' — отправить владельцу изображения (комната user:<uploadedBy>).
+const eventTargets: Record<string, 'jury' | 'user' | 'all'> = {
+  new_submission: 'jury',
+  new_appeal: 'jury',
+  appeal_resolved: 'jury',
+  image_processed: 'user',
+  scoreboard_updated: 'all',
+};
+
 app.post('/internal/events', express.json({ limit: '256kb' }), (req, res) => {
   const supplied = req.header('x-internal-events-secret') ?? '';
   const a = Buffer.from(internalEventsSecret);
@@ -60,12 +72,55 @@ app.post('/internal/events', express.json({ limit: '256kb' }), (req, res) => {
   if (!event || !allowedEvents.has(event)) {
     return res.status(400).json({ error: 'Неизвестный тип события' });
   }
-  io.emit(event, payload);
+
+  const target = eventTargets[event] ?? 'all';
+  if (target === 'user') {
+    const uploadedBy = (payload as { uploadedBy?: string } | null)?.uploadedBy;
+    if (uploadedBy) {
+      io.to(`user:${uploadedBy}`).emit(event, payload);
+    }
+    // Если владелец не подключён, событие теряется: фронтенд дополнительно
+    // запрашивает статус изображения по HTTP.
+  } else if (target === 'jury') {
+    io.to('jury').emit(event, payload);
+  } else {
+    io.emit(event, payload);
+  }
   return res.status(202).json({ accepted: true, event });
 });
 
 // ---------- Проверка JWT ----------
 app.use(authenticate);
+
+// ---------- Приватные фотографии ----------
+// Изображения бланков — приватные данные: доступ только у Жюри и Администратора.
+// Токен можно передать заголовком Authorization или query-параметром token
+// (нужно для <img src> и window.open, которые не умеют заголовки).
+const PHOTO_ROLES = new Set(['JURY', 'ADMIN']);
+
+app.use('/uploads', (req, res, next) => {
+  const header = req.headers.authorization;
+  let token: string | undefined;
+  if (header?.startsWith('Bearer ')) {
+    token = header.slice(7);
+  } else if (typeof req.query.token === 'string' && req.query.token.length > 0) {
+    token = req.query.token;
+  }
+
+  if (!token) {
+    return res.status(401).json({ error: 'Токен не предоставлен' });
+  }
+
+  try {
+    const payload = jwt.verify(token, config.jwtSecret) as JwtPayload;
+    if (!PHOTO_ROLES.has(String(payload.role))) {
+      return res.status(403).json({ error: 'Недостаточно прав для просмотра изображений' });
+    }
+    return next();
+  } catch {
+    return res.status(401).json({ error: 'Недействительный токен' });
+  }
+});
 
 // ---------- Проксирование ----------
 const onError =
@@ -141,7 +196,31 @@ const io = new SocketServer(server, {
   },
 });
 io.on('connection', (socket) => {
-  console.log(`[socket.io] клиент подключён: ${socket.id}`);
+  // Авторизация Socket.IO: токен из handshake.auth.token или handshake.query.token.
+  // Валидный токен -> комната 'jury' (для Жюри/Админа) и комната владельца 'user:<id>'.
+  // Без токена соединение остаётся анонимным и получает только публичные события.
+  const token =
+    (socket.handshake.auth?.token as string | undefined) ??
+    (typeof socket.handshake.query.token === 'string' ? socket.handshake.query.token : undefined);
+
+  if (token) {
+    try {
+      const payload = jwt.verify(token, config.jwtSecret) as JwtPayload;
+      if (payload.role === 'JURY' || payload.role === 'ADMIN') {
+        socket.join('jury');
+      }
+      if (payload.id) {
+        socket.join(`user:${payload.id}`);
+      }
+      console.log(`[socket.io] клиент подключён: ${socket.id} (роль: ${payload.role ?? 'нет'})`);
+      return;
+    } catch {
+      console.log(`[socket.io] клиент подключён: ${socket.id} (недействительный токен, анонимно)`);
+      return;
+    }
+  }
+
+  console.log(`[socket.io] клиент подключён: ${socket.id} (анонимно)`);
   socket.on('disconnect', () => console.log(`[socket.io] клиент отключён: ${socket.id}`));
 });
 

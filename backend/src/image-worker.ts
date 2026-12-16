@@ -9,6 +9,7 @@ import IORedis from 'ioredis';
 import { Worker } from 'bullmq';
 
 import { markImageFailed, processImage } from './services/image.service';
+import { enqueueImage } from './services/image.queue';
 import uploadRoutes from './routes/upload.routes';
 
 // dotenv.config();
@@ -85,6 +86,47 @@ worker.on('failed', (job, error) => {
       console.error(`Не удалось отметить изображение ${job.data.imageId} как FAILED:`, failure);
     });
   }
+});
+
+// Восстановление после падения между регистрацией изображения в Core и
+// постановкой задания в Redis: такие записи остаются в PROCESSING навсегда.
+// При старте worker перезаводит их в очередь (если файл на месте) или
+// помечает FAILED (если файл потерян).
+const coreUrl = (process.env.CORE_SERVICE_URL ?? 'http://localhost:3003').replace(/\/$/, '');
+const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
+const stuckMinutes = Math.max(1, Number(process.env.STUCK_IMAGE_MINUTES ?? 5));
+
+async function recoverStuckImages(): Promise<void> {
+  if (!internalSecret) {
+    console.warn('Восстановление пропущено: INTERNAL_SERVICE_SECRET не задан');
+    return;
+  }
+  const response = await fetch(
+    `${coreUrl}/api/internal/images/stuck?olderThanMinutes=${stuckMinutes}`,
+    { headers: { 'x-internal-service-secret': internalSecret }, signal: AbortSignal.timeout(5000) },
+  );
+  if (!response.ok) {
+    throw new Error(`Core вернул HTTP ${response.status}`);
+  }
+  const { images } = (await response.json()) as { images: Array<{ id: string; filePath: string; uploadedBy: string }> };
+  for (const image of images) {
+    const filePath = path.join(uploadDir, image.filePath);
+    if (fs.existsSync(filePath)) {
+      // jobId = imageId, поэтому повторная постановка дедуплицируется BullMQ.
+      await enqueueImage({ imageId: image.id, filePath, uploadedById: image.uploadedBy });
+      console.log(`Восстановление: изображение ${image.id} перезапущено в обработку`);
+    } else {
+      await markImageFailed(image.id);
+      console.warn(`Восстановление: файл ${image.filePath} не найден, изображение ${image.id} помечено FAILED`);
+    }
+  }
+  if (images.length > 0) {
+    console.log(`Восстановление: обработано застрявших изображений: ${images.length}`);
+  }
+}
+
+recoverStuckImages().catch((error) => {
+  console.error('Восстановление застрявших изображений не выполнено:', error.message);
 });
 
 const PORT = Number(process.env.IMAGE_WORKER_PORT ?? 3004);

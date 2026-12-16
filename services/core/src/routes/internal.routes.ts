@@ -19,6 +19,27 @@ router.use((req, res, next) => {
   next();
 });
 
+// Изображения, застрявшие в PROCESSING/UPLOADED (например, процесс упал между
+// регистрацией в Core и постановкой в очередь Redis). Worker вызывает это
+// при старте и перезаводит такие задания в обработку.
+router.get('/images/stuck', async (req, res: Response) => {
+  try {
+    const minutes = Math.max(1, Number(req.query.olderThanMinutes ?? 5) || 5);
+    const cutoff = new Date(Date.now() - minutes * 60_000);
+    const images = await prisma.blankImage.findMany({
+      where: {
+        status: { in: ['UPLOADED', 'PROCESSING'] },
+        createdAt: { lt: cutoff },
+      },
+      select: { id: true, filePath: true, uploadedBy: true, createdAt: true },
+    });
+    return res.json({ images });
+  } catch (error) {
+    console.error('Core: ошибка поиска застрявших изображений:', error);
+    return res.status(500).json({ error: 'Не удалось получить список изображений' });
+  }
+});
+
 // Worker регистрирует изображение через Core. Worker не пишет в БД Core напрямую.
 router.post('/images', async (req: Request, res: Response) => {
   try {
@@ -118,6 +139,7 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
       status: finalStatus.toLowerCase(),
       submissionId,
       qrData: qrData ?? null,
+      uploadedBy: image.uploadedBy,
     });
 
     return res.json({ imageId, status: finalStatus, submissionId });

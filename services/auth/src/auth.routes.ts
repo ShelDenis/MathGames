@@ -45,14 +45,24 @@ router.post('/register', async (req: Request, res: Response) => {
     const data = registerSchema.parse(req.body);
     const role = data.role ?? 'STUDENT';
 
-    // Если самостоятельный выбор роли выключен, не-студентов создаёт только админ
-    if (role !== 'STUDENT' && !env.ALLOW_ROLE_SELECTION) {
-      const caller = readToken(req);
-      if (!caller || caller.role !== 'ADMIN') {
-        return res
-          .status(403)
-          .json({ error: 'Пользователя с такой ролью может создать только администратор' });
-      }
+    const caller = readToken(req);
+    const callerIsAdmin = caller?.role === 'ADMIN';
+
+    // Привилегированные роли (Жюри, Админ) выдаёт только администратор,
+    // независимо от ALLOW_ROLE_SELECTION: публичный пользователь не может
+    // назначить себе административные права.
+    if ((role === 'ADMIN' || role === 'JURY') && !callerIsAdmin) {
+      return res
+        .status(403)
+        .json({ error: 'Пользователя с такой ролью может создать только администратор' });
+    }
+
+    // Остальные не-студенческие роли при выключенном ALLOW_ROLE_SELECTION
+    // создаёт только админ
+    if (role !== 'STUDENT' && !callerIsAdmin && !env.ALLOW_ROLE_SELECTION) {
+      return res
+        .status(403)
+        .json({ error: 'Пользователя с такой ролью может создать только администратор' });
     }
 
     const existing = await prisma.user.findUnique({ where: { email: data.email } });

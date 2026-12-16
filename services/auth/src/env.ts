@@ -16,6 +16,7 @@ export const env = {
   // Запасного значения нет специально: без секрета сервис не должен стартовать
   JWT_SECRET: required('JWT_SECRET'),
   JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN ?? '7d',
-  ALLOW_ROLE_SELECTION: (process.env.ALLOW_ROLE_SELECTION ?? 'true') === 'true',
+  // По умолчанию выбор роли при публичной регистрации запрещён (безопасное значение)
+  ALLOW_ROLE_SELECTION: (process.env.ALLOW_ROLE_SELECTION ?? 'false') === 'true',
   INTERNAL_SERVICE_SECRET: process.env.INTERNAL_SERVICE_SECRET ?? '',
 };

@@ -40,6 +40,11 @@ const selectSub = (sub: Submission, index: number) => {
   currentIndex.value = index
 }
 
+// Фото бланков отдаёт Gateway и требует токен (защита приватных изображений).
+// <img src> не умеет отправлять заголовки, поэтому токен передаётся query-параметром.
+const imageUrl = (filePath: string) =>
+  `http://localhost:3001/uploads/${filePath}?token=${encodeURIComponent(localStorage.getItem('token') ?? '')}`
+
 const score = async (isCorrect: boolean) => {
   if (!selected.value) return
   const points = isCorrect ? selected.value.task.maxPoints * selected.value.multiplier : 0
@@ -70,7 +75,11 @@ const handleKeydown = (e: KeyboardEvent) => {
 onMounted(() => {
   loadQueue()
   window.addEventListener('keydown', handleKeydown)
-  socket = io(API_URL.replace('/api', ''))
+  // Токен нужен, чтобы Gateway поместил сокет в комнату 'jury'
+  // (событие new_submission приходит только жюри и администраторам).
+  socket = io(API_URL.replace('/api', ''), {
+    auth: { token: localStorage.getItem('token') ?? '' },
+  })
   socket.on('new_submission', loadQueue)
 })
 onUnmounted(() => { window.removeEventListener('keydown', handleKeydown); socket?.disconnect() })
@@ -102,7 +111,7 @@ onUnmounted(() => { window.removeEventListener('keydown', handleKeydown); socket
     <!-- Правая панель: Просмотр и кнопки -->
     <div class="flex-1 flex flex-col">
       <div v-if="selected" class="flex-1 p-6 overflow-y-auto flex flex-col items-center">
-        <img :src="`http://localhost:3004/uploads/${selected.image.filePath}`" />
+        <img :src="imageUrl(selected.image.filePath)" />
         <div class="bg-white p-4 rounded-lg shadow w-full max-w-2xl flex justify-between items-center">
           <div>
             <div class="flex items-center gap-3">
