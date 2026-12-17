@@ -81,16 +81,21 @@ model Task {
 // ============ ЗАГРУЗКА ФОТО И ПРОВЕРКА ============
 
 model BlankImage {
-  id            String      @id @default(uuid())
-  filePath      String
-  thumbnailPath String?
-  status        ImageStatus @default(UPLOADED)
-  qrData        String?
-  uploadedBy    String
-  createdAt     DateTime    @default(now())
+  id               String      @id @default(uuid())
+  filePath         String
+  thumbnailPath    String?
+  status           ImageStatus @default(UPLOADED)
+  qrData           String?
+  uploadedBy       String
+  // Стабильный ключ запроса загрузки: одна и та же попытка upload при повторе
+  // (потеря ответа, ретрай клиента) получает ту же запись BlankImage и тот же
+  // imageId, поэтому не создаёт второе решение.
+  uploadRequestId  String?
+  createdAt        DateTime    @default(now())
 
   submission Submission?
 
+  @@unique([uploadRequestId])
   @@map("blank_images")
 }
 

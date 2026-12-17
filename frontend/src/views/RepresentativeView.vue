@@ -8,6 +8,8 @@ const API_URL = 'http://localhost:3001/api'
 let socket: Socket
 let currentImageId: string | null = null
 let statusTimer: ReturnType<typeof setInterval> | null = null
+// Стабильный ключ текущей попытки загрузки (повтор после потери ответа).
+let uploadRequestKey = ''
 
 // Терминальные статусы обработки: после них опрос статуса больше не нужен.
 const FINAL_STATUSES = ['ready', 'needs_rescan', 'failed']
@@ -100,6 +102,14 @@ const uploadImage = async () => {
   const formData = new FormData()
   formData.append('image', selectedFile.value)
 
+  // Стабильный ключ попытки загрузки: если ответ потерян и представитель
+  // повторяет загрузку того же файла в рамках этой сессии, сервер вернёт тот
+  // же imageId и не создаст второе решение.
+  if (!uploadRequestKey) {
+    uploadRequestKey =
+      (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2))
+  }
+
   // try {
   //   await axios.post(`${API_URL}/upload`, formData, {
   //     headers: { 'Content-Type': 'multipart/form-data' }
@@ -118,9 +128,12 @@ const uploadImage = async () => {
 
     const response = await axios.post(`${API_URL}/upload`, formData, {
       headers: {
-        Authorization: token ? `Bearer ${token}` : ''
+        Authorization: token ? `Bearer ${token}` : '',
+        'x-upload-request-id': uploadRequestKey || undefined
       }
     })
+    // Запрос прошёл успешно — следующая загрузка получит новый ключ.
+    uploadRequestKey = ''
 
     currentImageId = response.data.imageId
 
