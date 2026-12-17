@@ -44,6 +44,9 @@ router.get('/', async (req: Request, res: Response) => {
       
       if (ifNoneMatch === cached.etag) {
         console.log(`♻️ Табло турнира ${tournamentId}: 304 Not Modified (кеш)`);
+        // ETag клиента устарел после инвалидации снимка — сбрасываем,
+        // чтобы следующий запрос вернул актуальный снимок табло.
+        res.removeHeader('ETag');
         return res.status(304).end();
       }
 

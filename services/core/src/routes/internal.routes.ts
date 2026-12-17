@@ -41,22 +41,58 @@ router.get('/images/stuck', async (req, res: Response) => {
 });
 
 // Worker регистрирует изображение через Core. Worker не пишет в БД Core напрямую.
+// uploadRequestId — стабильный ключ запроса загрузки. Повторная регистрация с тем
+// же ключом возвращает существующую запись (тот же imageId), поэтому повтор
+// запроса после потери ответа не создаёт второе фото и второе решение.
 router.post('/images', async (req: Request, res: Response) => {
   try {
-    const { filePath, uploadedBy } = req.body as { filePath?: string; uploadedBy?: string };
+    const { filePath, uploadedBy, uploadRequestId } = req.body as {
+      filePath?: string;
+      uploadedBy?: string;
+      uploadRequestId?: string;
+    };
     if (!filePath || !uploadedBy) {
       return res.status(400).json({ error: 'Необходимо передать filePath и uploadedBy' });
     }
 
-    const image = await prisma.blankImage.create({
-      data: {
-        filePath: path.basename(filePath),
-        uploadedBy,
-        status: 'PROCESSING',
-      },
-      select: { id: true, filePath: true, status: true },
-    });
-    return res.status(201).json(image);
+    const normalizedRequestId = typeof uploadRequestId === 'string' && uploadRequestId.trim()
+      ? uploadRequestId.trim()
+      : null;
+
+    if (normalizedRequestId) {
+      const existing = await prisma.blankImage.findUnique({
+        where: { uploadRequestId: normalizedRequestId },
+        select: { id: true, filePath: true, status: true },
+      });
+      if (existing) {
+        // 200 вместо 201 — это возврат ранее созданной записи, а не новая.
+        return res.status(200).json(existing);
+      }
+    }
+
+    try {
+      const image = await prisma.blankImage.create({
+        data: {
+          filePath: path.basename(filePath),
+          uploadedBy,
+          status: 'PROCESSING',
+          uploadRequestId: normalizedRequestId,
+        },
+        select: { id: true, filePath: true, status: true },
+      });
+      return res.status(201).json(image);
+    } catch (createError: any) {
+      // Гонка двух повторов: unique-конфликт по uploadRequestId — читаем и
+      // возвращаем победившую запись вместо ошибки.
+      if (normalizedRequestId && createError?.code === 'P2002') {
+        const existing = await prisma.blankImage.findUnique({
+          where: { uploadRequestId: normalizedRequestId },
+          select: { id: true, filePath: true, status: true },
+        });
+        if (existing) return res.status(200).json(existing);
+      }
+      throw createError;
+    }
   } catch (error) {
     console.error('Core: ошибка регистрации изображения:', error);
     return res.status(500).json({ error: 'Не удалось зарегистрировать изображение' });

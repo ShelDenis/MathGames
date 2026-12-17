@@ -6,8 +6,8 @@ import { invalidateScoreboardCache } from './scoreboard.routes';
 
 const router = Router();
 
-// РџРѕР»СѓС‡РёС‚СЊ РѕС‡РµСЂРµРґСЊ Р°РїРµР»Р»СЏС†РёР№ (Р–СЋСЂРё)
-// РџСѓС‚СЊ Р±СѓРґРµС‚: GET /api/appeals/pending
+// Получить очередь апелляций (Жюри)
+// Путь будет: GET /api/appeals/pending
 router.get('/pending', authMiddleware, requireRole('JURY', 'ADMIN'), async (req: Request, res: Response) => {
   const appeals = await prisma.appeal.findMany({
     where: { status: 'PENDING' },
@@ -19,41 +19,51 @@ router.get('/pending', authMiddleware, requireRole('JURY', 'ADMIN'), async (req:
   res.json(appeals);
 });
 
-// Р Р°СЃСЃРјРѕС‚СЂРµС‚СЊ Р°РїРµР»Р»СЏС†РёСЋ (Р–СЋСЂРё)
-// РџСѓС‚СЊ Р±СѓРґРµС‚: POST /api/appeals/:id/resolve
+// Рассмотреть апелляцию (Жюри)
+// Путь будет: POST /api/appeals/:id/resolve
 router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async (req: AuthRequest, res: Response) => {
   try {
     const { action, newPoints } = req.body; // action: 'ACCEPTED' | 'REJECTED'
-    
-    const appeal = await prisma.appeal.update({
-      where: { id: String(req.params.id) },
-      data: { status: action, resolvedAt: new Date() },
-      include: { submission: true },
-    });
 
-    if (action === 'ACCEPTED') {
-      await prisma.submission.update({
-        where: { id: appeal.submissionId },
-        data: { points: newPoints, status: 'RESOLVED' },
-      });
-    } else {
-      await prisma.submission.update({
-        where: { id: appeal.submissionId },
-        data: { status: 'RESOLVED' },
-      });
+    if (!['ACCEPTED', 'REJECTED'].includes(action)) {
+      return res.status(400).json({ error: 'Некорректное решение по апелляции' });
     }
 
-    const updatedSubmission = await prisma.submission.findUnique({
-      where: { id: appeal.submissionId },
-      include: { task: true, team: true, appeal: true },
+    // Решение по апелляции применяется атомарно: статус апелляции и результат
+    // решения записываются в одной транзакции. Сбой любой из записей откатывает
+    // обе — частично применённое решение невозможно.
+    const resolution = await prisma.$transaction(async (tx) => {
+      const appeal = await tx.appeal.update({
+        where: { id: String(req.params.id) },
+        data: { status: action, resolvedAt: new Date() },
+        include: { submission: { include: { task: true } } },
+      });
+
+      const updatedSubmission = await tx.submission.update({
+        where: { id: appeal.submissionId },
+        data: action === 'ACCEPTED'
+          ? { points: Number(newPoints ?? 0), status: 'RESOLVED' }
+          : { status: 'RESOLVED' },
+        include: { task: true, team: true, appeal: true },
+      });
+
+      return { appeal, updatedSubmission };
     });
-    
-    await publishGatewayEvent('scoreboard_updated', updatedSubmission);
-    await publishGatewayEvent('appeal_resolved', updatedSubmission);
-    res.json(appeal);
+
+    // Транзакция прошла — снимок табло больше не актуален. Инвалидируем кеш
+    // нужного турнира ДО рассылки событий, чтобы подписчики не получили
+    // устаревшие баллы из прогретого кеша.
+    const tournamentId = resolution.updatedSubmission.task?.tournamentId;
+    if (tournamentId) {
+      invalidateScoreboardCache(tournamentId);
+    }
+
+    await publishGatewayEvent('scoreboard_updated', resolution.updatedSubmission);
+    await publishGatewayEvent('appeal_resolved', resolution.updatedSubmission);
+    res.json(resolution.appeal);
   } catch (error) {
-    console.error('РћС€РёР±РєР° СЂР°СЃСЃРјРѕС‚СЂРµРЅРёСЏ Р°РїРµР»Р»СЏС†РёРё:', error);
-    res.status(500).json({ error: 'РћС€РёР±РєР° СЂР°СЃСЃРјРѕС‚СЂРµРЅРёСЏ Р°РїРµР»Р»СЏС†РёРё' });
+    console.error('Ошибка рассмотрения апелляции:', error);
+    res.status(500).json({ error: 'Ошибка рассмотрения апелляции' });
   }
 });
 

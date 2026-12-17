@@ -89,16 +89,27 @@ router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (r
 router.post('/:id/appeal', authMiddleware, requireRole('STUDENT', 'ADMIN'), async (req: Request, res: Response) => {
   try {
     const { reason } = req.body;
-    if (!reason) return res.status(400).json({ error: 'РЈРєР°Р¶РёС‚Рµ РїСЂРёС‡РёРЅСѓ Р°РїРµР»Р»СЏС†РёРё' });
+    if (!reason) return res.status(400).json({ error: 'Укажите причину апелляции' });
 
-    const submission = await prisma.submission.update({
-      where: { id: String(req.params.id) },
-      data: { status: 'APPEALED' },
-    });
+    // Подача апелляции атомарна и идемпотентна: статус решения и запись
+    // апелляции создаются в одной транзакции. Повторный запрос (например,
+    // после потери ответа) вернёт существующую апелляцию, а не дубликат.
+    const appeal = await prisma.$transaction(async (tx) => {
+      const existing = await tx.appeal.findUnique({
+        where: { submissionId: String(req.params.id) },
+        include: { submission: { include: { task: true, team: true, image: true } } },
+      });
+      if (existing) return existing;
 
-    const appeal = await prisma.appeal.create({
-      data: { submissionId: submission.id, reason },
-      include: { submission: { include: { task: true, team: true, image: true } } },
+      const submission = await tx.submission.update({
+        where: { id: String(req.params.id) },
+        data: { status: 'APPEALED' },
+      });
+
+      return tx.appeal.create({
+        data: { submissionId: submission.id, reason },
+        include: { submission: { include: { task: true, team: true, image: true } } },
+      });
     });
 
     await publishGatewayEvent('new_appeal', appeal);

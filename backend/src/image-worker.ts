@@ -129,6 +129,16 @@ recoverStuckImages().catch((error) => {
   console.error('Восстановление застрявших изображений не выполнено:', error.message);
 });
 
+// Периодическое восстановление: сбой может произойти между записью фото в Core
+// и постановкой задания в Redis не только до старта worker'а. Повторяем проверку
+// по таймеру; повторная постановка дедуплицируется BullMQ (jobId = imageId).
+const recoveryIntervalMs = Math.max(60_000, Number(process.env.STUCK_IMAGE_SCAN_MS ?? 120_000));
+const recoveryTimer = setInterval(() => {
+  recoverStuckImages().catch((error) => {
+    console.error('Периодическое восстановление не выполнено:', error.message);
+  });
+}, recoveryIntervalMs);
+
 const PORT = Number(process.env.IMAGE_WORKER_PORT ?? 3004);
 
 server.listen(PORT, () => {
@@ -136,6 +146,7 @@ server.listen(PORT, () => {
 });
 
 async function shutdown() {
+  clearInterval(recoveryTimer);
   await worker.close();
   await connection.quit();
   server.close(() => process.exit(0));
