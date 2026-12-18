@@ -19,9 +19,43 @@ router.use((req, res, next) => {
   next();
 });
 
-// Изображения, застрявшие в PROCESSING/UPLOADED (например, процесс упал между
-// регистрацией в Core и постановкой в очередь Redis). Worker вызывает это
-// при старте и перезаводит такие задания в обработку.
+/**
+ * Поддержка двух форматов QR:
+ * 1) новый формат: BLANK:NNNNN (5 цифр)
+ * 2) старый формат: JSON с полем code (5 цифр)
+ * Также принимает уже распарсенный blankCode от Worker.
+ */
+function extractBlankCode(
+  qrData?: string | null,
+  blankCode?: string | null,
+): string | null {
+  if (blankCode && /^\d{5}$/.test(blankCode)) return blankCode;
+
+  if (qrData) {
+    // Старый формат: JSON {"code":"12345", ...}
+    try {
+      const json = JSON.parse(qrData);
+      if (
+        json &&
+        typeof json === 'object' &&
+        typeof json.code === 'string' &&
+        /^\d{5}$/.test(json.code)
+      ) {
+        return json.code;
+      }
+    } catch {
+      // не JSON — пробуем новый формат
+    }
+
+    // Новый формат прямо в qrData: BLANK:12345
+    const match = /^BLANK:(\d{5})$/.exec(qrData);
+    if (match) return match[1];
+  }
+
+  return null;
+}
+
+// Изображения, застрявшие в PROCESSING/UPLOADED...
 router.get('/images/stuck', async (req, res: Response) => {
   try {
     const minutes = Math.max(1, Number(req.query.olderThanMinutes ?? 5) || 5);
@@ -40,10 +74,7 @@ router.get('/images/stuck', async (req, res: Response) => {
   }
 });
 
-// Worker регистрирует изображение через Core. Worker не пишет в БД Core напрямую.
-// uploadRequestId — стабильный ключ запроса загрузки. Повторная регистрация с тем
-// же ключом возвращает существующую запись (тот же imageId), поэтому повтор
-// запроса после потери ответа не создаёт второе фото и второе решение.
+// Worker регистрирует изображение через Core...
 router.post('/images', async (req: Request, res: Response) => {
   try {
     const { filePath, uploadedBy, uploadRequestId } = req.body as {
@@ -65,7 +96,6 @@ router.post('/images', async (req: Request, res: Response) => {
         select: { id: true, filePath: true, status: true },
       });
       if (existing) {
-        // 200 вместо 201 — это возврат ранее созданной записи, а не новая.
         return res.status(200).json(existing);
       }
     }
@@ -82,8 +112,6 @@ router.post('/images', async (req: Request, res: Response) => {
       });
       return res.status(201).json(image);
     } catch (createError: any) {
-      // Гонка двух повторов: unique-конфликт по uploadRequestId — читаем и
-      // возвращаем победившую запись вместо ошибки.
       if (normalizedRequestId && createError?.code === 'P2002') {
         const existing = await prisma.blankImage.findUnique({
           where: { uploadRequestId: normalizedRequestId },
@@ -122,11 +150,12 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
     let submissionWasCreated = false;
 
     if (status === 'READY') {
-      if (!blankCode || !/^\d{5}$/.test(blankCode)) {
+      const resolvedCode = extractBlankCode(qrData, blankCode);
+      if (!resolvedCode) {
         finalStatus = 'NEEDS_RESCAN';
       } else {
         const blank = await prisma.printedBlank.findUnique({
-          where: { code: blankCode },
+          where: { code: resolvedCode },
           include: { task: true, team: true },
         });
         if (!blank) {
