@@ -6,6 +6,13 @@ import jsQR from 'jsqr'  // ← НОВЫЙ ИМПОРТ
 
 const API_URL = 'http://localhost:3001/api'
 let socket: Socket
+let currentImageId: string | null = null
+let statusTimer: ReturnType<typeof setInterval> | null = null
+// Стабильный ключ текущей попытки загрузки (повтор после потери ответа).
+let uploadRequestKey = ''
+
+// Терминальные статусы обработки: после них опрос статуса больше не нужен.
+const FINAL_STATUSES = ['ready', 'needs_rescan', 'failed']
 
 interface RecognizedData {
   taskTitle?: string
@@ -95,52 +102,170 @@ const uploadImage = async () => {
   const formData = new FormData()
   formData.append('image', selectedFile.value)
 
+  // Стабильный ключ попытки загрузки: если ответ потерян и представитель
+  // повторяет загрузку того же файла в рамках этой сессии, сервер вернёт тот
+  // же imageId и не создаст второе решение.
+  if (!uploadRequestKey) {
+    uploadRequestKey =
+      (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random().toString(36).slice(2))
+  }
+
+  // try {
+  //   await axios.post(`${API_URL}/upload`, formData, {
+  //     headers: { 'Content-Type': 'multipart/form-data' }
+  //   })
+  //   uploadStatus.value = 'processing'
+  //   statusMessage.value = 'Обработка на сервере...'
+  // } catch (error) {
+  //   uploadStatus.value = 'error'
+  //   statusMessage.value = 'Ошибка загрузки'
+  // }
   try {
-    await axios.post(`${API_URL}/upload`, formData, {
-      headers: { 'Content-Type': 'multipart/form-data' }
+    // const response = await axios.post(`${API_URL}/upload`, formData, {
+    //   headers: { 'Content-Type': 'multipart/form-data' }
+    // })
+    const token = localStorage.getItem('token')
+
+    const response = await axios.post(`${API_URL}/upload`, formData, {
+      headers: {
+        Authorization: token ? `Bearer ${token}` : '',
+        'x-upload-request-id': uploadRequestKey || undefined
+      }
     })
+    // Запрос прошёл успешно — следующая загрузка получит новый ключ.
+    uploadRequestKey = ''
+
+    currentImageId = response.data.imageId
+
     uploadStatus.value = 'processing'
     statusMessage.value = 'Обработка на сервере...'
+
+    // Запрашиваем статус по HTTP: результат может прийти раньше, чем мы
+    // подпишемся на socket, или событие может потеряться. Дальше статус
+    // периодически обновляется до терминального (см. startStatusPolling).
+    startStatusPolling()
   } catch (error) {
     uploadStatus.value = 'error'
     statusMessage.value = 'Ошибка загрузки'
+    console.error('Ошибка загрузки изображения:', error)
+  }
+}
+
+// onMounted(() => {
+//   socket = io('http://localhost:3001')
+//   socket.on('image_processed', (data) => {
+//     if (data.status === 'ready') {
+//       uploadStatus.value = 'success'
+//       statusMessage.value = '✅ Готово! Работа отправлена жюри'
+//       selectedFile.value = null
+      
+//       if (data.qrData) {
+//         try {
+//           const qrPayload = JSON.parse(data.qrData)
+//           recognizedQr.value = {
+//             multiplier: qrPayload.multiplier,
+//             basePoints: qrPayload.basePoints,
+//             taskTitle: qrPayload.taskTitle || `Задача ${qrPayload.taskId}`,
+//             teamName: qrPayload.teamName || `Команда ${qrPayload.teamId}`
+//           }
+//         } catch {
+//           recognizedQr.value = null
+//         }
+//       }
+//     } else if (data.status === 'needs_rescan') {
+//       uploadStatus.value = 'error'
+//       statusMessage.value = '⚠️ QR-код не распознан сервером. Переснимите бланк.'
+//       recognizedQr.value = null
+//     } else {
+//       uploadStatus.value = 'error'
+//       statusMessage.value = '❌ Ошибка обработки'
+//       recognizedQr.value = null
+//     }
+//   })
+// })
+
+// Применяет результат обработки к интерфейсу. Используется и для realtime-события,
+// и для ответа HTTP-запроса статуса.
+const applyImageResult = (data: { imageId?: string; status?: string }) => {
+  // Игнорируем результаты от других изображений
+  if (!currentImageId || data.imageId !== currentImageId) {
+    return
+  }
+
+  if (data.status === 'ready') {
+    uploadStatus.value = 'success'
+    statusMessage.value = '✅ Готово! Работа отправлена жюри'
+    selectedFile.value = null
+    recognizedQr.value = null
+  } else if (data.status === 'needs_rescan') {
+    uploadStatus.value = 'error'
+    statusMessage.value =
+      '⚠️ QR-код не распознан сервером. Переснимите бланк.'
+    recognizedQr.value = null
+  } else if (data.status === 'failed') {
+    uploadStatus.value = 'error'
+    statusMessage.value = '❌ Ошибка обработки'
+    recognizedQr.value = null
+  }
+  // Промежуточные статусы (uploaded/processing) игнорируем: обработка ещё
+  // идёт, опрос продолжится и вернёт терминальный результат.
+}
+
+// Запрашивает статус текущего изображения по HTTP (Core проверяет права: владелец или админ).
+const fetchImageStatus = async () => {
+  if (!currentImageId) return
+  try {
+    const token = localStorage.getItem('token')
+    const response = await axios.get(`${API_URL}/images/${currentImageId}/status`, {
+      headers: { Authorization: token ? `Bearer ${token}` : '' },
+    })
+    applyImageResult(response.data)
+    if (FINAL_STATUSES.includes(response.data.status)) {
+      stopStatusPolling()
+    }
+  } catch (error) {
+    // Сеть/сервер временно недоступны — попробуем в следующий раз.
+    console.error('Не удалось получить статус изображения:', error)
+  }
+}
+
+const startStatusPolling = () => {
+  stopStatusPolling()
+  fetchImageStatus()
+  statusTimer = setInterval(fetchImageStatus, 5000)
+}
+
+const stopStatusPolling = () => {
+  if (statusTimer) {
+    clearInterval(statusTimer)
+    statusTimer = null
   }
 }
 
 onMounted(() => {
-  socket = io('http://localhost:3001')
-  socket.on('image_processed', (data) => {
-    if (data.status === 'ready') {
-      uploadStatus.value = 'success'
-      statusMessage.value = '✅ Готово! Работа отправлена жюри'
-      selectedFile.value = null
-      
-      if (data.qrData) {
-        try {
-          const qrPayload = JSON.parse(data.qrData)
-          recognizedQr.value = {
-            multiplier: qrPayload.multiplier,
-            basePoints: qrPayload.basePoints,
-            taskTitle: qrPayload.taskTitle || `Задача ${qrPayload.taskId}`,
-            teamName: qrPayload.teamName || `Команда ${qrPayload.teamId}`
-          }
-        } catch {
-          recognizedQr.value = null
-        }
-      }
-    } else if (data.status === 'needs_rescan') {
-      uploadStatus.value = 'error'
-      statusMessage.value = '⚠️ QR-код не распознан сервером. Переснимите бланк.'
-      recognizedQr.value = null
-    } else {
-      uploadStatus.value = 'error'
-      statusMessage.value = '❌ Ошибка обработки'
-      recognizedQr.value = null
-    }
+  // Токен передаётся, чтобы Gateway поместил сокет в комнату владельца (user:<id>)
+  // и персональные события image_processed доходили до этого пользователя.
+  socket = io('http://localhost:3001', {
+    auth: { token: localStorage.getItem('token') ?? '' },
+  })
+
+  socket.on('image_processed', applyImageResult)
+
+  // После переподключения мог быть пропущен результат: synchronизируемся по HTTP.
+  socket.on('reconnect', () => {
+    fetchImageStatus()
+  })
+
+  socket.on('connect_error', (error) => {
+    console.error(
+      'Ошибка подключения к Image Worker:',
+      error.message
+    )
   })
 })
 
 onUnmounted(() => {
+  stopStatusPolling()
   socket?.disconnect()
 })
 </script>

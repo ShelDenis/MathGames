@@ -35,9 +35,16 @@ const resolveAppeal = async (appealId: string, action: 'ACCEPTED' | 'REJECTED') 
   await loadAppeals()
 }
 
+// Фото бланков отдаёт Gateway и требует токен (защита приватных изображений).
+const imageUrl = (filePath: string) =>
+  `http://localhost:3001/uploads/${filePath}?token=${encodeURIComponent(localStorage.getItem('token') ?? '')}`
+
 onMounted(() => {
   loadAppeals()
-  socket = io('http://localhost:3001')
+  // Токен нужен, чтобы Gateway поместил сокет в комнату 'jury'
+  socket = io('http://localhost:3001', {
+    auth: { token: localStorage.getItem('token') ?? '' },
+  })
   socket.on('new_appeal', loadAppeals)
 })
 
@@ -61,10 +68,10 @@ onUnmounted(() => socket?.disconnect())
             <p class="text-sm text-gray-500">Текущие баллы: {{ appeal.submission.points }} (×{{ appeal.submission.multiplier }})</p>
           </div>
           <img 
-            :src="`http://localhost:3001/uploads/${appeal.submission.image.filePath}`" 
+            :src="imageUrl(appeal.submission.image.filePath)" 
             class="w-32 h-32 object-cover border rounded cursor-pointer hover:opacity-80"
             title="Нажмите, чтобы открыть в полном размере"
-            @click="window.open(`http://localhost:3001/uploads/${appeal.submission.image.filePath}`, '_blank')"
+            @click="window.open(imageUrl(appeal.submission.image.filePath), '_blank')"
           />
         </div>
 
