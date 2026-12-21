@@ -166,3 +166,15 @@ enum AppealStatus {
   ACCEPTED
   REJECTED
 }
+
+// Общая для всех реплик Core версия снимков табло. Инкремент этой строки
+// внутри транзакции записи — единственный источник инвалидации кеша:
+// любая реплика при промахе локального кеша читает актуальную версию из БД
+// и не отдаёт прогретый, но устаревший снимок.
+model ScoreboardVersion {
+  tournamentId String   @id
+  version      BigInt   @default(0)
+  updatedAt    DateTime @updatedAt
+
+  @@map("scoreboard_versions")
+}

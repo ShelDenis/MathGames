@@ -20,7 +20,8 @@ interface Appeal {
 }
 
 const appeals = ref<Appeal[]>([])
-const newPoints = ref(0)
+// Жюри выбирает вердикт перепроверки; баллы вычисляет Core по maxPoints и множителю.
+const verdict = ref<'CORRECT' | 'INCORRECT'>('CORRECT')
 
 const loadAppeals = async () => {
   const { data } = await axios.get(`${API_URL}/appeals/pending`)
@@ -30,7 +31,7 @@ const loadAppeals = async () => {
 const resolveAppeal = async (appealId: string, action: 'ACCEPTED' | 'REJECTED') => {
   await axios.post(`${API_URL}/appeals/${appealId}/resolve`, {
     action,
-    newPoints: action === 'ACCEPTED' ? newPoints.value : 0
+    verdict: action === 'ACCEPTED' ? verdict.value : undefined
   })
   await loadAppeals()
 }
@@ -82,13 +83,11 @@ onUnmounted(() => socket?.disconnect())
 
         <div class="flex gap-4 items-end">
           <div class="flex-1">
-            <label class="block text-sm font-semibold mb-1">Новые баллы (если принять):</label>
-            <input 
-              v-model.number="newPoints" 
-              type="number" 
-              :max="appeal.submission.task.maxPoints * appeal.submission.multiplier"
-              class="w-full p-2 border rounded"
-            />
+            <label class="block text-sm font-semibold mb-1">Вердикт при принятии (баллы посчитает система):</label>
+            <select v-model="verdict" class="w-full p-2 border rounded bg-white">
+              <option value="CORRECT">Засчитать полностью (maxPoints × множитель)</option>
+              <option value="INCORRECT">Оставить 0 баллов</option>
+            </select>
           </div>
           <button 
             @click="resolveAppeal(appeal.id, 'REJECTED')"

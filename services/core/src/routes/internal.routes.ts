@@ -3,6 +3,8 @@ import { timingSafeEqual } from 'crypto';
 import path from 'path';
 import prisma from '../config/database';
 import { publishGatewayEvent } from '../services/gateway-events';
+import { bumpScoreboardVersion } from '../services/scoreboard-version';
+import { refreshScoreboardOnSignal } from './scoreboard.routes';
 
 const router = Router();
 const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
@@ -166,6 +168,9 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
               where: { imageId }, select: { id: true },
             });
             if (existing) return { id: existing.id, created: false };
+            // Решение меняет ленту турнира — общая версия табло инкрементируется
+            // в той же транзакции, что и запись.
+            await bumpScoreboardVersion(tx, blank.task?.tournamentId ?? null);
             const created = await tx.submission.create({
               data: {
                 taskId: blank.taskId,
@@ -211,6 +216,25 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
   } catch (error) {
     console.error('Core: ошибка сохранения результата обработки:', error);
     return res.status(500).json({ error: 'Не удалось сохранить результат обработки' });
+  }
+});
+
+/**
+ * Push-инвалидация кешированных снимков табло (P2).
+ * Gateway вызывает ЭТОТ маршрут на каждой реплике Core после рассылки
+ * scoreboard_updated / appeal_resolved: прогретый снимок другой реплики
+ * обновляется сразу, а не по истечении TTL. Повторные расчёты одной версии
+ * объединяются (single-flight), поэтому шторм сигналов не плодит шторм запросов.
+ */
+router.post('/scoreboard/refresh', async (req: Request, res: Response) => {
+  try {
+    const tournamentId = typeof req.body?.tournamentId === 'string' ? req.body.tournamentId : null;
+    if (!tournamentId) return res.status(400).json({ error: 'Не указан tournamentId' });
+    await refreshScoreboardOnSignal(tournamentId);
+    return res.json({ ok: true, tournamentId });
+  } catch (error) {
+    console.error('Core: ошибка обновления кеша табло:', error);
+    return res.status(500).json({ error: 'Не удалось обновить кеш табло' });
   }
 });
 

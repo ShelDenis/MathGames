@@ -31,6 +31,7 @@ export const createTeamSchema = z.object({
   tournamentId: z.string().uuid(),
 });
 
+// Жюри передаёт только вердикт — баллы вычисляются в Core из правил задачи.
 export const scoreSubmissionSchema = z.object({
-  points: z.number().int().min(0),
+  verdict: z.enum(['CORRECT', 'INCORRECT']),
 });
