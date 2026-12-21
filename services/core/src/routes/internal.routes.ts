@@ -57,6 +57,26 @@ function extractBlankCode(
   return null;
 }
 
+/**
+ * [187] Ограничение допустимых переходов статуса BlankImage.
+ * READY — терминальный успех: повторная обработка не должна переводить его
+ * в FAILED/PROCESSING (иначе при существующем Submission фото станет FAILED).
+ * FAILED можно повторить только явным NEEDS_RESCAN.
+ */
+type BlankStatus = 'UPLOADED' | 'PROCESSING' | 'READY' | 'NEEDS_RESCAN' | 'FAILED';
+
+const ALLOWED_BLANK_TRANSITIONS: Record<BlankStatus, BlankStatus[]> = {
+  UPLOADED: ['PROCESSING', 'READY', 'NEEDS_RESCAN', 'FAILED'],
+  PROCESSING: ['READY', 'NEEDS_RESCAN', 'FAILED'],
+  READY: ['READY', 'NEEDS_RESCAN'],
+  NEEDS_RESCAN: ['READY', 'NEEDS_RESCAN', 'FAILED', 'PROCESSING'],
+  FAILED: ['FAILED', 'NEEDS_RESCAN', 'PROCESSING'],
+};
+
+function canTransitionBlank(from: BlankStatus, to: BlankStatus): boolean {
+  return ALLOWED_BLANK_TRANSITIONS[from]?.includes(to) ?? false;
+}
+
 // Изображения, застрявшие в PROCESSING/UPLOADED...
 router.get('/images/stuck', async (req, res: Response) => {
   try {
@@ -98,6 +118,9 @@ router.post('/images', async (req: Request, res: Response) => {
         select: { id: true, filePath: true, status: true },
       });
       if (existing) {
+        // [112] Возвращаем КАНОНИЧЕСКИЙ filePath сохранённого оригинала.
+        // Worker обязан использовать именно его для очереди, а свой лишний
+        // файл удалить после сверки.
         return res.status(200).json(existing);
       }
     }
@@ -147,9 +170,23 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
     const image = await prisma.blankImage.findUnique({ where: { id: imageId } });
     if (!image) return res.status(404).json({ error: 'Изображение не найдено' });
 
+    const currentStatus = image.status as BlankStatus;
     let finalStatus: 'READY' | 'NEEDS_RESCAN' | 'FAILED' = status;
     let submissionId: string | null = null;
     let submissionWasCreated = false;
+
+    // [187] Если решение уже существует, фото не должно стать FAILED.
+    if (status === 'FAILED') {
+      const existingSubmission = await prisma.submission.findUnique({
+        where: { imageId },
+        select: { id: true },
+      });
+      if (existingSubmission) {
+        // Решение есть — оставляем READY/текущий, не портим фото.
+        finalStatus = canTransitionBlank(currentStatus, 'READY') ? 'READY' : currentStatus as any;
+        submissionId = existingSubmission.id;
+      }
+    }
 
     if (status === 'READY') {
       const resolvedCode = extractBlankCode(qrData, blankCode);
@@ -163,13 +200,25 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
         if (!blank) {
           finalStatus = 'NEEDS_RESCAN';
         } else {
+          // [187] ОДНА транзакция: Submission + BlankImage.update + bump версии.
+          // При повторе решение находится по imageId, фото всё равно
+          // переводится в READY, дубль Submission не создаётся.
           const result = await prisma.$transaction(async (tx) => {
             const existing = await tx.submission.findUnique({
               where: { imageId }, select: { id: true },
             });
-            if (existing) return { id: existing.id, created: false };
-            // Решение меняет ленту турнира — общая версия табло инкрементируется
-            // в той же транзакции, что и запись.
+            if (existing) {
+              await tx.blankImage.update({
+                where: { id: imageId },
+                data: {
+                  status: 'READY',
+                  thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
+                  qrData: qrData ?? null,
+                },
+              });
+              return { id: existing.id, created: false };
+            }
+
             await bumpScoreboardVersion(tx, blank.task?.tournamentId ?? null);
             const created = await tx.submission.create({
               data: {
@@ -181,6 +230,16 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
               },
               select: { id: true },
             });
+
+            await tx.blankImage.update({
+              where: { id: imageId },
+              data: {
+                status: 'READY',
+                thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
+                qrData: qrData ?? null,
+              },
+            });
+
             return { id: created.id, created: true };
           });
           submissionId = result.id;
@@ -189,14 +248,23 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
       }
     }
 
-    await prisma.blankImage.update({
-      where: { id: imageId },
-      data: {
-        status: finalStatus,
-        thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
-        qrData: qrData ?? null,
-      },
-    });
+    // Если READY-ветка не выполнялась (NEEDS_RESCAN / FAILED) — обновляем фото
+    // отдельно, но с проверкой допустимого перехода.
+    if (finalStatus !== 'READY') {
+      if (canTransitionBlank(currentStatus, finalStatus as BlankStatus)) {
+        await prisma.blankImage.update({
+          where: { id: imageId },
+          data: {
+            status: finalStatus,
+            thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
+            qrData: qrData ?? null,
+          },
+        });
+      } else {
+        // Недопустимый переход (например, READY -> FAILED) — не портим запись.
+        finalStatus = currentStatus as any;
+      }
+    }
 
     if (submissionId && submissionWasCreated) {
       const submission = await prisma.submission.findUnique({
@@ -222,9 +290,7 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
 /**
  * Push-инвалидация кешированных снимков табло (P2).
  * Gateway вызывает ЭТОТ маршрут на каждой реплике Core после рассылки
- * scoreboard_updated / appeal_resolved: прогретый снимок другой реплики
- * обновляется сразу, а не по истечении TTL. Повторные расчёты одной версии
- * объединяются (single-flight), поэтому шторм сигналов не плодит шторм запросов.
+ * scoreboard_updated / appeal_resolved...
  */
 router.post('/scoreboard/refresh', async (req: Request, res: Response) => {
   try {

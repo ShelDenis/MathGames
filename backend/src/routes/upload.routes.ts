@@ -4,7 +4,6 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { authMiddleware, requireRole, AuthRequest } from '../auth/auth';
-// import { processImage } from '../services/image.service';
 import { enqueueImage } from '../services/image.queue';
 
 const router = Router();
@@ -69,7 +68,10 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
 
     // Запись BlankImage создаёт Core через внутренний API. Worker не подключается
     // к БД Core и не имеет Prisma-модели Submission.
-    let blankImage: { id: string } | null = null;
+    // [112] Core возвращает канонический filePath сохранённого оригинала.
+    // Worker обязан использовать именно его для очереди, а свой локальный файл
+    // удалить, если пути разошлись (повтор с тем же uploadRequestId).
+    let blankImage: { id: string; filePath: string; status: string } | null = null;
     let registrationError = '';
     // До трёх попыток: если ответ потерян (таймаут/разрыв), повтор с тем же
     // uploadRequestId вернёт уже созданную запись вместо новой.
@@ -94,7 +96,7 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
           if (registration.status < 500) break;
           continue;
         }
-        blankImage = await registration.json() as { id: string };
+        blankImage = await registration.json() as { id: string; filePath: string; status: string };
       } catch (err: any) {
         registrationError = err?.message ?? String(err);
       }
@@ -106,10 +108,28 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(503).json({ error: 'Core Service не смог зарегистрировать изображение' });
     }
 
+    // [112] Канонический путь от Core — именно он должен попасть в очередь.
+    const canonicalPath = blankImage.filePath;
+    const localPath = path.basename(req.file.path);
+
+    // Если Core вернул другой путь, значит это повтор с тем же uploadRequestId:
+    // оригинал уже лежит под каноническим именем, наш новый файл — лишний.
+    if (canonicalPath !== localPath) {
+      fs.unlink(req.file.path, () => undefined);
+    }
+
+    // Проверяем, что оригинал реально есть на диске (вдруг его удалили).
+    const canonicalFullPath = path.join(uploadDir, canonicalPath);
+    if (!fs.existsSync(canonicalFullPath)) {
+      // Оригинал потерян — фиксируем ошибку, свой файл уже удалили выше.
+      // Если canonicalPath === localPath, файл должен был существовать.
+      return res.status(503).json({ error: 'Оригинал изображения не найден на диске' });
+    }
+
     try {
       await enqueueImage({
         imageId: blankImage.id,
-        filePath: req.file.path,
+        filePath: canonicalFullPath, // ← канонический путь, не req.file.path
         uploadedById: req.user!.id,
       });
     } catch (queueError) {
