@@ -47,10 +47,12 @@ const imageUrl = (filePath: string) =>
 
 const score = async (isCorrect: boolean) => {
   if (!selected.value) return
-  const points = isCorrect ? selected.value.task.maxPoints * selected.value.multiplier : 0
-  
+  // Баллы считает Core по вердикту и правилам задачи — клиент передаёт
+  // только вердикт (итоговую оценку подделать нельзя).
+  const verdict = isCorrect ? 'CORRECT' : 'INCORRECT'
+
   try {
-    await axios.post(`${API_URL}/submissions/${selected.value.id}/score`, { points })
+    await axios.post(`${API_URL}/submissions/${selected.value.id}/score`, { verdict })
     queue.value = queue.value.filter(s => s.id !== selected.value!.id)
 
     await loadHistory()

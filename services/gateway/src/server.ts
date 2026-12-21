@@ -61,6 +61,31 @@ const eventTargets: Record<string, 'jury' | 'user' | 'all'> = {
   scoreboard_updated: 'all',
 };
 
+// Push-инвалидация снимков табло на ВСЕХ репликах Core (P2).
+// Инвалидация в процессе, выставившем оценку, не достигает других реплик:
+// их прогретые кеш протухает до 30 секунд. Поэтому Gateway — единственный,
+// кто знает все адреса Core, — после рассылки события асинхронно шлёт сигнал
+// каждой реплике; реплика сбрасывает устаревший снимок и прогревает новый.
+async function notifyCoreReplicasRefresh(tournamentId: string | undefined) {
+  if (!tournamentId) return;
+  await Promise.allSettled(
+    config.coreUrls.map(async (url) => {
+      const response = await fetch(`${url}/api/internal/scoreboard/refresh`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-internal-service-secret': internalEventsSecret,
+        },
+        body: JSON.stringify({ tournamentId }),
+        signal: AbortSignal.timeout(3000),
+      });
+      if (!response.ok) {
+        console.error(`Core ${url}: отказ принять сигнал инвалидации табло (HTTP ${response.status})`);
+      }
+    }),
+  );
+}
+
 app.post('/internal/events', express.json({ limit: '256kb' }), (req, res) => {
   const supplied = req.header('x-internal-events-secret') ?? '';
   const a = Buffer.from(internalEventsSecret);
@@ -86,6 +111,16 @@ app.post('/internal/events', express.json({ limit: '256kb' }), (req, res) => {
   } else {
     io.emit(event, payload);
   }
+
+  // Сигнал репликам не должен задерживать ответ Core и не может «уронить»
+  // обработку события: доставка best-effort, согласованность гарантирует
+  // общая версия табло в БД, проверяемая при каждом промахе локального кеша.
+  if (event === 'scoreboard_updated' || event === 'appeal_resolved' || event === 'new_appeal') {
+    const tournamentId = (payload as { task?: { tournamentId?: string }; tournamentId?: string } | null)
+      ?.tournamentId ?? (payload as { task?: { tournamentId?: string } } | null)?.task?.tournamentId;
+    void notifyCoreReplicasRefresh(typeof tournamentId === 'string' ? tournamentId : undefined);
+  }
+
   return res.status(202).json({ accepted: true, event });
 });
 
