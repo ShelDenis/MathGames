@@ -83,6 +83,14 @@ onMounted(() => {
     auth: { token: localStorage.getItem('token') ?? '' },
   })
   socket.on('new_submission', loadQueue)
+
+  // После разрыва и переподключения могли потеряться работы, поступившие во
+  // время разрыва (событие new_submission не переигрывается) — перечитываем
+  // очередь по HTTP. Событие reconnect эмитит Manager (socket.io), поэтому
+  // слушаем socket.io.on; первичное подключение покрыто loadQueue() выше.
+  socket.io.on('reconnect', () => {
+    loadQueue()
+  })
 })
 onUnmounted(() => { window.removeEventListener('keydown', handleKeydown); socket?.disconnect() })
 </script>

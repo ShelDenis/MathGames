@@ -251,8 +251,10 @@ onMounted(() => {
 
   socket.on('image_processed', applyImageResult)
 
-  // После переподключения мог быть пропущен результат: synchronизируемся по HTTP.
-  socket.on('reconnect', () => {
+  // После переподключения мог быть пропущен результат: синхронизируемся по HTTP.
+  // Событие reconnect эмитит Manager (socket.io), поэтому слушаем socket.io.on
+  // (socket.on('reconnect') в socket.io-client 4.x не срабатывает).
+  socket.io.on('reconnect', () => {
     fetchImageStatus()
   })
 

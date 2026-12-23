@@ -99,10 +99,11 @@ router.get('/images/stuck', async (req, res: Response) => {
 // Worker регистрирует изображение через Core...
 router.post('/images', async (req: Request, res: Response) => {
   try {
-    const { filePath, uploadedBy, uploadRequestId } = req.body as {
+    const { filePath, uploadedBy, uploadRequestId, contentHash } = req.body as {
       filePath?: string;
       uploadedBy?: string;
       uploadRequestId?: string;
+      contentHash?: string;
     };
     if (!filePath || !uploadedBy) {
       return res.status(400).json({ error: 'Необходимо передать filePath и uploadedBy' });
@@ -111,18 +112,39 @@ router.post('/images', async (req: Request, res: Response) => {
     const normalizedRequestId = typeof uploadRequestId === 'string' && uploadRequestId.trim()
       ? uploadRequestId.trim()
       : null;
+    const normalizedHash = typeof contentHash === 'string' && contentHash.trim()
+      ? contentHash.trim().toLowerCase()
+      : null;
 
-    if (normalizedRequestId) {
+    // Повтор с тем же ключом: Core отдаёт каноническую запись, но только если
+    // ключ действительно тот же самый — тот же владелец и тот же отпечаток
+    // содержимого. Иначе это конфликт: ключ занят другим файлом.
+    const findExisting = async () => {
+      if (!normalizedRequestId) return null;
       const existing = await prisma.blankImage.findUnique({
         where: { uploadRequestId: normalizedRequestId },
-        select: { id: true, filePath: true, status: true },
+        select: { id: true, filePath: true, status: true, uploadedBy: true, contentHash: true },
       });
-      if (existing) {
-        // [112] Возвращаем КАНОНИЧЕСКИЙ filePath сохранённого оригинала.
-        // Worker обязан использовать именно его для очереди, а свой лишний
-        // файл удалить после сверки.
-        return res.status(200).json(existing);
+      if (!existing) return null;
+      if (existing.uploadedBy !== uploadedBy) {
+        return { conflict: 'Ключ загрузки уже принадлежит другому пользователю' as const };
       }
+      if (normalizedHash && existing.contentHash && existing.contentHash !== normalizedHash) {
+        return { conflict: 'Под тем же ключом загружен другой файл (отпечаток не совпадает)' as const };
+      }
+      return { existing };
+    };
+
+    const found = await findExisting();
+    if (found && 'conflict' in found) {
+      return res.status(409).json({ error: found.conflict });
+    }
+    if (found && found.existing) {
+      // [112] Возвращаем КАНОНИЧЕСКИЙ filePath сохранённого оригинала.
+      // Worker обязан использовать именно его для очереди, а свой лишний
+      // файл удалить после сверки.
+      const { id, filePath: canonicalPath, status } = found.existing;
+      return res.status(200).json({ id, filePath: canonicalPath, status });
     }
 
     try {
@@ -132,17 +154,23 @@ router.post('/images', async (req: Request, res: Response) => {
           uploadedBy,
           status: 'PROCESSING',
           uploadRequestId: normalizedRequestId,
+          contentHash: normalizedHash,
         },
         select: { id: true, filePath: true, status: true },
       });
       return res.status(201).json(image);
     } catch (createError: any) {
       if (normalizedRequestId && createError?.code === 'P2002') {
-        const existing = await prisma.blankImage.findUnique({
-          where: { uploadRequestId: normalizedRequestId },
-          select: { id: true, filePath: true, status: true },
-        });
-        if (existing) return res.status(200).json(existing);
+        // Параллельная регистрация с тем же ключом: сверяем владельца и
+        // отпечаток уже созданной записи.
+        const retryFound = await findExisting();
+        if (retryFound && 'conflict' in retryFound) {
+          return res.status(409).json({ error: retryFound.conflict });
+        }
+        if (retryFound && retryFound.existing) {
+          const { id, filePath: canonicalPath, status } = retryFound.existing;
+          return res.status(200).json({ id, filePath: canonicalPath, status });
+        }
       }
       throw createError;
     }

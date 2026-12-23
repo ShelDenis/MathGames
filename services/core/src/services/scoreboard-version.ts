@@ -21,23 +21,20 @@ export interface CachedSnapshot {
 
 export type CacheEntry = CachedSnapshot | Promise<CachedSnapshot>;
 
-interface InflightEntry {
-  promise: Promise<CachedSnapshot>;
-  settledAt: number;
-}
-
-const STALE_INFLIGHT_MS = 10_000;
-
 /**
  * Кеш-механика, общая для GET-роута scoreboard и для обработчика событий
  * Gateway: снимки по версии, однопоточный пересчёт (single-flight) и
  * «объединение повторных расчётов одной версии» при одновременном промахе.
+ *
+ * Незавершённые расчёты объединяются по паре «турнир, версия»: расчёт, снятый
+ * со старой версии, не обслуживает запросы актуальной версии. Завершённый
+ * расчёт удаляется из inflight и повторно не возвращается.
  */
 export function createSnapshotCache(ttlMs: number) {
   // tournamentId -> снимок (или незавершённый расчёт) + версия, на которой он снят
   const cache = new Map<string, CacheEntry>();
-  // tournamentId -> незавершённый расчёт: все промахи одной версии ждут его
-  const inflight = new Map<string, InflightEntry>();
+  // «tournamentId@версия» -> незавершённый расчёт именно этой версии
+  const inflight = new Map<string, Promise<CachedSnapshot>>();
 
   const peekSettled = (tournamentId: string): CachedSnapshot | undefined => {
     const entry = cache.get(tournamentId);
@@ -45,38 +42,47 @@ export function createSnapshotCache(ttlMs: number) {
   };
 
   const getOrCompute = async (
-    key: string,
-    compute: () => Promise<any[]>,
+    tournamentId: string,
+    expectedVersion: bigint,
+    compute: (tx: Prisma.TransactionClient) => Promise<any[]>,
   ): Promise<CachedSnapshot> => {
-    const now = Date.now();
-
     // Повторные промахи одной и той же версии не плодят параллельные
     // одинаковые запросы к БД — все ждут один расчёт (single-flight).
+    // Расчёт другой версии не может обслуживать этот запрос.
+    const key = `${tournamentId}@${expectedVersion}`;
     const running = inflight.get(key);
-    if (running) {
-      const fresh = now - running.settledAt < STALE_INFLIGHT_MS;
-      if (fresh) return running.promise;
-      inflight.delete(key);
-    }
+    if (running) return running;
 
     const promise = (async (): Promise<CachedSnapshot> => {
-      const [versionRow, data] = await Promise.all([
-        prisma.scoreboardVersion.findUnique({ where: { tournamentId: key } }),
-        compute(),
-      ]);
-      return { version: versionRow?.version ?? 0n, data };
+      // Версия и данные читаются в одной транзакции REPEATABLE READ — из
+      // согласованного снимка БД: версия соответствует ровно этим данным, а
+      // не записи, закоммиченной между двумя независимыми чтениями.
+      return prisma.$transaction(
+        async (tx) => {
+          const versionRow = await tx.scoreboardVersion.findUnique({
+            where: { tournamentId },
+          });
+          const data = await compute(tx);
+          return { version: versionRow?.version ?? 0n, data };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+      );
     })();
 
-    inflight.set(key, { promise, settledAt: now });
+    inflight.set(key, promise);
     try {
       const snapshot = await promise;
-      cache.set(key, snapshot);
+      // Более старый снимок не затирает более свежий (гонка двух версий).
+      const prev = peekSettled(tournamentId);
+      if (!prev || prev.version <= snapshot.version) {
+        cache.set(tournamentId, snapshot);
+      }
       return snapshot;
     } finally {
+      // Завершённый расчёт удаляется из inflight: повторно он больше не
+      // выдаётся — следующий промах снимет уже актуальную версию.
       const current = inflight.get(key);
-      if (current?.promise === promise) {
-        inflight.set(key, { promise, settledAt: Date.now() });
-      }
+      if (current === promise) inflight.delete(key);
     }
   };
 
@@ -95,7 +101,7 @@ export function createSnapshotCache(ttlMs: number) {
      */
     async fresh(
       tournamentId: string,
-      compute: () => Promise<any[]>,
+      compute: (tx: Prisma.TransactionClient) => Promise<any[]>,
     ): Promise<{ snapshot: CachedSnapshot; wasHit: boolean }> {
       const dbVersion = await readSharedVersion(tournamentId);
 
@@ -107,13 +113,17 @@ export function createSnapshotCache(ttlMs: number) {
 
       if (isHit) return { snapshot: cached!, wasHit: true };
 
-      const snapshot = await getOrCompute(tournamentId, compute);
-      cacheTimestamps.set(tournamentId, Date.now());
-      // Если пока длился расчёт версия снова изменилась, следующий запрос
-      // увидит промах и переснимет данные.
-      if (snapshot.version !== dbVersion) {
-        cacheTimestamps.set(tournamentId, 0);
-      }
+      // Расчёт объединяется по паре «турнир, версия»: снимок выдаётся для
+      // версии, актуальной на момент запроса, — старый расчёт не переиспользуется.
+      const snapshot = await getOrCompute(tournamentId, dbVersion, compute);
+      // Кеш греется, только если снимок не старше запрошенной версии.
+      // Если во время расчёта версия ушла вперёд, снимок снят со свежей
+      // версии — его можно отдавать; запрос со ещё более свежей версии
+      // при следующем обращении переснимет данные.
+      cacheTimestamps.set(
+        tournamentId,
+        snapshot.version >= dbVersion ? Date.now() : 0,
+      );
       return { snapshot, wasHit: false };
     },
 
@@ -122,18 +132,18 @@ export function createSnapshotCache(ttlMs: number) {
      * (push-инвалидация вместо ожидания TTL). Снимок, соответствующий уже
      * известной общей версии, не пересчитывается.
      */
-    async refreshOnSignal(tournamentId: string, compute: () => Promise<any[]>) {
+    async refreshOnSignal(tournamentId: string, compute: (tx: Prisma.TransactionClient) => Promise<any[]>) {
       const dbVersion = await readSharedVersion(tournamentId);
       const cached = peekSettled(tournamentId);
       if (cached && cached.version >= dbVersion) {
         cacheTimestamps.set(tournamentId, Date.now());
         return;
       }
-      const snapshot = await getOrCompute(tournamentId, compute);
-      cacheTimestamps.set(tournamentId, Date.now());
-      if (snapshot.version !== dbVersion) {
-        cacheTimestamps.set(tournamentId, 0);
-      }
+      const snapshot = await getOrCompute(tournamentId, dbVersion, compute);
+      cacheTimestamps.set(
+        tournamentId,
+        snapshot.version >= dbVersion ? Date.now() : 0,
+      );
     },
   };
 }

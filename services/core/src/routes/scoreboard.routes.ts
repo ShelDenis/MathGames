@@ -31,7 +31,7 @@ export function invalidateScoreboardCache(tournamentId: string) {
  */
 export async function refreshScoreboardOnSignal(tournamentId?: string | null) {
   if (!tournamentId) return;
-  await snapshots.refreshOnSignal(tournamentId, () => fetchScoreboardSubmissions(tournamentId));
+  await snapshots.refreshOnSignal(tournamentId, (tx) => fetchScoreboardSubmissions(tournamentId, tx));
 }
 
 // GET /api/scoreboard?tournamentId=xxx
@@ -49,8 +49,8 @@ router.get('/', async (req: Request, res: Response) => {
     // Кеш актуален только если локальный снимок снят на текущей ОБЩЕЙ версии.
     // Прогретый снимок другой реплики после чужой записи — промах, данные
     // переснимаются; устаревший ответ клиент не получит никогда.
-    const { snapshot, wasHit } = await snapshots.fresh(tournamentId, () =>
-      fetchScoreboardSubmissions(tournamentId),
+    const { snapshot, wasHit } = await snapshots.fresh(tournamentId, (tx) =>
+      fetchScoreboardSubmissions(tournamentId, tx),
     );
     const etag = computeEtag(snapshot.data);
 

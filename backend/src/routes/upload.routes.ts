@@ -52,19 +52,22 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(503).json({ error: 'Не настроен ключ взаимодействия с Core Service' });
     }
 
-    // Стабильный ключ запроса загрузки. Клиент может прислать свой
-    // (заголовок x-upload-request-id — повтор после потери ответа), иначе
-    // ключ выводится из имени файла, размера и пользователя: повтор той же
-    // фотографии от того же представителя даёт тот же ключ, поэтому повтор
-    // не создаёт второе фото и второе решение.
+    // Стабильный ключ запроса загрузки привязан к владельцу и к отпечатку
+    // СОДЕРЖИМОГО файла (sha256 байт), а не к имени и размеру: два разных
+    // файла с одинаковым именем и размером — разные загрузки, а не повтор.
+    // Клиентский x-upload-request-id остаётся допустимым, но Core сверяет
+    // владельца и отпечаток и вернёт 409, если ключ занят другим файлом.
     const clientRequestId = typeof req.header('x-upload-request-id') === 'string'
       ? String(req.header('x-upload-request-id')).trim()
       : '';
-    const fileHash = crypto
-      .createHash('sha256')
-      .update(`${req.file.originalname}:${req.file.size}`)
-      .digest('hex');
-    const uploadRequestId = (clientRequestId || `${req.user!.id}:${fileHash}`).slice(0, 191);
+    const contentHash = await new Promise<string>((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const stream = fs.createReadStream(req.file!.path);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', reject);
+    });
+    const uploadRequestId = (clientRequestId || `${req.user!.id}:${contentHash}`).slice(0, 191);
 
     // Запись BlankImage создаёт Core через внутренний API. Worker не подключается
     // к БД Core и не имеет Prisma-модели Submission.
@@ -87,12 +90,20 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
             filePath: req.file.filename,
             uploadedBy: req.user!.id,
             uploadRequestId,
+            contentHash,
           }),
           signal: AbortSignal.timeout(5000),
         });
         if (!registration.ok) {
           registrationError = `Core вернул HTTP ${registration.status}`;
-          // 4xx — системная ошибка, повтор бессмысленен
+          // 409 — ключ занят другим файлом: повтор бессмысленен, отдаём
+          // конфликт клиенту как есть.
+          if (registration.status === 409) {
+            const details = await registration.json().catch(() => ({})) as { error?: string };
+            fs.unlink(req.file.path, () => undefined);
+            return res.status(409).json({ error: details.error ?? 'Конфликт ключа загрузки' });
+          }
+          // Прочие 4xx — повтор бессмысленен
           if (registration.status < 500) break;
           continue;
         }
@@ -111,18 +122,25 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
     // [112] Канонический путь от Core — именно он должен попасть в очередь.
     const canonicalPath = blankImage.filePath;
     const localPath = path.basename(req.file.path);
+    const canonicalFullPath = path.join(uploadDir, canonicalPath);
 
-    // Если Core вернул другой путь, значит это повтор с тем же uploadRequestId:
-    // оригинал уже лежит под каноническим именем, наш новый файл — лишний.
+    // Если Core вернул другой путь, значит это повтор с тем же uploadRequestId.
+    // Новую копию удаляем ТОЛЬКО после того, убедились, что канонический
+    // оригинал реально лежит на диске: иначе (ответ Core потерян, оригинал
+    // удалён) мы потеряли бы обе копии и осталась бы пустая запись.
     if (canonicalPath !== localPath) {
-      fs.unlink(req.file.path, () => undefined);
+      if (fs.existsSync(canonicalFullPath)) {
+        // Оригинал на месте — новая копия лишняя.
+        fs.unlink(req.file.path, () => undefined);
+      } else {
+        // Оригинал потерян — новая копия становится оригиналом.
+        fs.renameSync(req.file.path, canonicalFullPath);
+        console.warn(`Канонический оригинал ${canonicalPath} отсутствовал, восстановлен из копии повторной загрузки`);
+      }
     }
 
     // Проверяем, что оригинал реально есть на диске (вдруг его удалили).
-    const canonicalFullPath = path.join(uploadDir, canonicalPath);
     if (!fs.existsSync(canonicalFullPath)) {
-      // Оригинал потерян — фиксируем ошибку, свой файл уже удалили выше.
-      // Если canonicalPath === localPath, файл должен был существовать.
       return res.status(503).json({ error: 'Оригинал изображения не найден на диске' });
     }
 

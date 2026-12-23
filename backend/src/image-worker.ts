@@ -112,7 +112,8 @@ async function recoverStuckImages(): Promise<void> {
   for (const image of images) {
     const filePath = path.join(uploadDir, image.filePath);
     if (fs.existsSync(filePath)) {
-      // jobId = imageId, поэтому повторная постановка дедуплицируется BullMQ.
+      // jobId = imageId: enqueueImage сам учитывает состояние существующей
+      // задачи — failed/completed перезаводит в очередь, активная не дублируется.
       await enqueueImage({ imageId: image.id, filePath, uploadedById: image.uploadedBy });
       console.log(`Восстановление: изображение ${image.id} перезапущено в обработку`);
     } else {

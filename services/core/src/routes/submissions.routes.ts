@@ -65,8 +65,8 @@ router.get('/scoreboard', async (req: Request, res: Response) => {
 // Оценка работы (Жюри). Баллы НЕ принимаются из запроса целиком: клиент
 // передаёт вердикт, Core вычисляет баллы по правилам задачи (maxPoints и
 // множитель бланка) и проверяет допустимость перехода состояния внутри
-// транзакции. Повторная оценка разрешена только по «просроченной» работе —
-// находящейся в апелляции (APPEALED): жюри пересматривает её заново.
+// транзакции. Работа с открытой апелляцией (APPEALED) пересматривается
+// НЕ здесь, а через /resolve апелляций — единый переход для апелляции.
 router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (req: AuthRequest, res: Response) => {
   try {
     const parsed = scoreSubmissionSchema.safeParse(req.body ?? {});
@@ -85,9 +85,10 @@ router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (r
       }
 
       // Допустимые переходы: PENDING_REVIEW/VERIFIED -> SCORED (первичная
-      // оценка), APPEALED -> SCORED (повторная оценка по апелляции).
+      // оценка). APPEALED сюда не входит: единый переход для работы с
+      // открытой апелляцией — рассмотрение через /resolve апелляций.
       // RESOLVED — финальное состояние, оно не переоценивается.
-      if (!['PENDING_REVIEW', 'VERIFIED', 'APPEALED'].includes(submission.status)) {
+      if (!['PENDING_REVIEW', 'VERIFIED'].includes(submission.status)) {
         return { code: 409, error: `Оценка невозможна из состояния ${submission.status}` } as const;
       }
 
@@ -97,9 +98,19 @@ router.post('/:id/score', authMiddleware, requireRole('JURY', 'ADMIN'), async (r
       // любой реплике, увидев новую версию, гарантированно видит новые данные.
       await bumpScoreboardVersion(tx, submission.task.tournamentId);
 
-      const updated = await tx.submission.update({
-        where: { id: submission.id },
+      // Гонка параллельных оценок: исходный статус проверяется непосредственно
+      // при обновлении (условный update). Проигравший гонку получает 409,
+      // а не молчаливую перезапись результата победителя.
+      const claimed = await tx.submission.updateMany({
+        where: { id: submission.id, status: { in: ['PENDING_REVIEW', 'VERIFIED'] } },
         data: { points, status: 'SCORED' },
+      });
+      if (claimed.count === 0) {
+        return { code: 409, error: 'Работа уже оценена или изменена параллельным запросом' } as const;
+      }
+
+      const updated = await tx.submission.findUniqueOrThrow({
+        where: { id: submission.id },
         include: { task: true, team: true },
       });
 
@@ -172,20 +183,23 @@ router.post('/:id/appeal', authMiddleware, requireRole('STUDENT', 'ADMIN'), asyn
         return { code: 200, appeal: submission.appeal, existing: true } as const;
       }
 
-      // Переход в APPEALED допускается только из SCORED.
-      if (submission.status !== 'SCORED') {
-        return { code: 409, error: 'Апелляцию можно подать только на оценённую работу (SCORED)' } as const;
-      }
-
+      // Общая версия табло — ДО записи перехода в APPEALED.
       await bumpScoreboardVersion(tx, submission.task?.tournamentId);
 
-      const updated = await tx.submission.update({
-        where: { id: submission.id },
+      // Переход в APPEALED допускается только из SCORED. Проверяется
+      // непосредственно при обновлении: параллельная подача апелляции не
+      // перезапишет результат и не создаст вторую апелляцию (submissionId
+      // уникален), а вернёт 409.
+      const claimed = await tx.submission.updateMany({
+        where: { id: submission.id, status: 'SCORED' },
         data: { status: 'APPEALED' },
       });
+      if (claimed.count === 0) {
+        return { code: 409, error: 'Статус работы изменился параллельно — апелляция не подана' } as const;
+      }
 
       const appeal = await tx.appeal.create({
-        data: { submissionId: updated.id, reason: String(reason).trim() },
+        data: { submissionId: submission.id, reason: String(reason).trim() },
         include: { submission: { include: { task: true, team: true, image: true } } },
       });
 

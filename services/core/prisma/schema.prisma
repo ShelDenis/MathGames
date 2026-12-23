@@ -91,6 +91,9 @@ model BlankImage {
   // (потеря ответа, ретрай клиента) получает ту же запись BlankImage и тот же
   // imageId, поэтому не создаёт второе решение.
   uploadRequestId  String?
+  // Отпечаток содержимого файла (sha256 байт): повтор с тем же ключом
+  // но другим файлом — это конфликт, а не квитанция на чужой снимок.
+  contentHash      String?
   createdAt        DateTime    @default(now())
 
   submission Submission?

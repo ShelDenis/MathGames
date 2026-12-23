@@ -74,14 +74,23 @@ router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async 
       // новые данные, как только увидит новую версию.
       await bumpScoreboardVersion(tx, current.submission.task?.tournamentId);
 
-      const appeal = await tx.appeal.update({
-        where: { id: current.id },
+      // Два противоположных решения по одной апелляции гонятся между собой:
+      // апелляция «захватывается» условным обновлением — первое решение
+      // выигрывает гонку, второе получает 409, а не перезапись.
+      const claimedAppeal = await tx.appeal.updateMany({
+        where: { id: current.id, status: 'PENDING' },
         data: { status: action, resolvedAt: new Date() },
-        include: { submission: { include: { task: true } } },
       });
+      if (claimedAppeal.count === 0) {
+        const e = new Error('Апелляция уже рассмотрена параллельным запросом');
+        (e as any).status = 409;
+        throw e;
+      }
 
-      const updatedSubmission = await tx.submission.update({
-        where: { id: appeal.submissionId },
+      // Работа должна быть в статусе APPEALED — тоже проверяется при
+      // обновлении; при проигрыше гонки захват апелляции откатывается.
+      const claimedSubmission = await tx.submission.updateMany({
+        where: { id: current.submissionId, status: 'APPEALED' },
         data: action === 'ACCEPTED'
           ? {
               points: computeAppealPoints(
@@ -93,6 +102,19 @@ router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async 
             }
           : // Отказ: прежняя оценка остаётся в силе, меняется только статус.
             { status: 'RESOLVED' },
+      });
+      if (claimedSubmission.count === 0) {
+        const e = new Error('Работа изменена параллельно — решение по апелляции не применено');
+        (e as any).status = 409;
+        throw e;
+      }
+
+      const appeal = await tx.appeal.findUniqueOrThrow({
+        where: { id: current.id },
+        include: { submission: { include: { task: true } } },
+      });
+      const updatedSubmission = await tx.submission.findUniqueOrThrow({
+        where: { id: appeal.submissionId },
         include: { task: true, team: true, appeal: true },
       });
 
@@ -117,7 +139,11 @@ router.post('/:id/resolve', authMiddleware, requireRole('JURY', 'ADMIN'), async 
     });
     await publishGatewayEvent('appeal_resolved', resolution.updatedSubmission);
     res.json(resolution.appeal);
-  } catch (error) {
+  } catch (error: any) {
+    // 409 из транзакции (проигравший гонку) — отдаём как есть, откат уже случился.
+    if (error?.status === 409) {
+      return res.status(409).json({ error: error.message });
+    }
     console.error('Ошибка рассмотрения апелляции:', error);
     res.status(500).json({ error: 'Ошибка рассмотрения апелляции' });
   }
