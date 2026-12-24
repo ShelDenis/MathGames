@@ -67,8 +67,9 @@ model Task {
   title         String
   description   String         @db.Text
   maxPoints     Int
+  answer        String?        @db.Text
   tournamentId  String?
-  tournament    Tournament?    @relation(fields: [tournamentId], references: [id], onDelete: SetNull) // ← ОБРАТНАЯ СВЯЗЬ
+  tournament    Tournament?    @relation(fields: [tournamentId], references: [id], onDelete: SetNull)
   submissions   Submission[]
   code          String?        @unique
   printedBlanks PrintedBlank[]

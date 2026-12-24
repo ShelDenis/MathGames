@@ -1,10 +1,10 @@
-
 import { Router, Request, Response } from 'express';
 import { randomInt } from 'crypto';
 import prisma from '../config/database';
 import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import path from 'path';
+import fs from 'fs';
 
 const router = Router();
 
@@ -76,28 +76,16 @@ async function getOrCreatePrintedBlank(
         data: { basePoints }
       });
     }
-
     return existing;
   }
 
-  // Короткий числовой код для QR; проверяем уникальность в базе.
   for (let attempt = 0; attempt < 20; attempt++) {
     const code = String(randomInt(10000, 100000));
-
-    const duplicate = await prisma.printedBlank.findUnique({
-      where: { code }
-    });
-
+    const duplicate = await prisma.printedBlank.findUnique({ where: { code } });
     if (duplicate) continue;
 
     return prisma.printedBlank.create({
-      data: {
-        code,
-        taskId,
-        teamId,
-        multiplier,
-        basePoints
-      }
+      data: { code, taskId, teamId, multiplier, basePoints }
     });
   }
 
@@ -118,24 +106,15 @@ router.get('/generate-team', async (req: Request, res: Response) => {
       include: { tournament: true }
     });
 
-    if (!team) {
-      return res.status(404).json({ error: 'Команда не найдена' });
-    }
+    if (!team) return res.status(404).json({ error: 'Команда не найдена' });
 
     const tasks = await prisma.task.findMany({
-      where: {
-        OR: [
-          { tournamentId: team.tournamentId },
-          { tournamentId: null }
-        ]
-      },
+      where: { OR: [{ tournamentId: team.tournamentId }, { tournamentId: null }] },
       orderBy: { id: 'asc' }
     });
 
     if (tasks.length === 0) {
-      return res.status(404).json({
-        error: 'Нет задач для этого турнира'
-      });
+      return res.status(404).json({ error: 'Нет задач для этого турнира' });
     }
 
     await ensureTaskCodes(tasks);
@@ -144,17 +123,10 @@ router.get('/generate-team', async (req: Request, res: Response) => {
     const safeName = transliterate(team.name);
 
     res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename=blanks_${safeName}.pdf`
-    );
+    res.setHeader('Content-Disposition', `attachment; filename=blanks_${safeName}.pdf`);
 
     const doc = new PDFDocument({ size: 'A6', margin: 15 });
-
-    doc.on('error', error => {
-      console.error('Ошибка создания PDF:', error);
-    });
-
+    doc.on('error', error => console.error('Ошибка создания PDF:', error));
     doc.pipe(res);
     doc.font(fontPath);
 
@@ -165,62 +137,30 @@ router.get('/generate-team', async (req: Request, res: Response) => {
         if (!isFirstPage) doc.addPage();
         isFirstPage = false;
 
-        const blank = await getOrCreatePrintedBlank(
-          task.id,
-          team.id,
-          multiplier,
-          task.maxPoints
-        );
+        const blank = await getOrCreatePrintedBlank(task.id, team.id, multiplier, task.maxPoints);
 
-        doc.fontSize(10)
-          .fillColor('gray')
+        doc.fontSize(10).fillColor('gray')
           .text(`Команда: ${team.name}`, { align: 'center' });
-
         doc.moveDown(0.2);
-
-        doc.fontSize(14)
-          .fillColor('black')
+        doc.fontSize(14).fillColor('black')
           .text(`Задача: ${task.code} — ${task.title}`, { align: 'center' });
-
         doc.moveDown(0.3);
-
-        doc.fontSize(11)
-          .text(task.description, {
-            align: 'center',
-            width: doc.page.width - 30
-          });
-
+        doc.fontSize(11).text(task.description, { align: 'center', width: doc.page.width - 30 });
         doc.moveDown(0.5);
 
-        const color =
-          multiplier === 1 ? 'black' : multiplier === 2 ? 'blue' : 'red';
-
-        doc.fontSize(18)
-          .fillColor(color)
+        const color = multiplier === 1 ? 'black' : multiplier === 2 ? 'blue' : 'red';
+        doc.fontSize(18).fillColor(color)
           .text(`Множитель: ×${multiplier}`, { align: 'center' });
-
         doc.moveDown(0.5);
         doc.fillColor('black');
 
-        // QR содержит только код. Данные бланка хранятся в базе.
-        const qrPayload = `BLANK:${blank.code}`;
-
-        const qrDataUrl = await QRCode.toDataURL(qrPayload, {
-          width: 200,
-          margin: 1,
-          errorCorrectionLevel: 'M',
+        const qrDataUrl = await QRCode.toDataURL(`BLANK:${blank.code}`, {
+          width: 200, margin: 1, errorCorrectionLevel: 'M',
           color: { dark: '#000000', light: '#ffffff' }
         });
-
-        doc.image(qrDataUrl, {
-          fit: [160, 160],
-          align: 'center'
-        });
-
+        doc.image(qrDataUrl, { fit: [160, 160], align: 'center' });
         doc.moveDown(0.3);
-
-        doc.fontSize(9)
-          .fillColor('gray')
+        doc.fontSize(9).fillColor('gray')
           .text('Отсканируйте представителем', { align: 'center' });
       }
     }
@@ -228,12 +168,121 @@ router.get('/generate-team', async (req: Request, res: Response) => {
     doc.end();
   } catch (error) {
     console.error('Ошибка генерации PDF:', error);
-
     if (!res.headersSent) {
       res.status(500).json({ error: 'Ошибка генерации PDF' });
     } else {
       res.destroy(error instanceof Error ? error : undefined);
     }
+  }
+});
+
+// POST /api/blanks/generate-tournament/:tournamentId
+// Предгенерация всех бланков турнира: создаёт PrintedBlank в БД и сохраняет PDF
+// в uploads/blanks/{tournamentId}/. Идемпотентно: повтор не создаёт дублей.
+router.post('/generate-tournament/:tournamentId', async (req: Request, res: Response) => {
+  try {
+    const tournamentId = String(req.params.tournamentId);
+
+    const tournament = await prisma.tournament.findUnique({
+      where: { id: tournamentId },
+      include: { teams: true },
+    });
+    if (!tournament) return res.status(404).json({ error: 'Турнир не найден' });
+    if (tournament.teams.length === 0) {
+      return res.status(400).json({ error: 'В турнире нет команд' });
+    }
+
+    const tasks = await prisma.task.findMany({
+      where: { OR: [{ tournamentId }, { tournamentId: null }] },
+      orderBy: { id: 'asc' },
+    });
+    if (tasks.length === 0) {
+      return res.status(400).json({ error: 'Нет задач для этого турнира' });
+    }
+
+    await ensureTaskCodes(tasks);
+
+    const outDir = path.join(__dirname, '../../uploads/blanks', tournamentId);
+    if (!fs.existsSync(outDir)) fs.mkdirSync(outDir, { recursive: true });
+
+    const fontPath = path.join(__dirname, '../../fonts/DejaVuSans.ttf');
+    const files: string[] = [];
+    let blanksCreated = 0;
+
+    for (const team of tournament.teams) {
+      const safeName = transliterate(team.name);
+      const filePath = path.join(outDir, `team_${safeName}_${team.id}.pdf`);
+
+      if (fs.existsSync(filePath)) {
+        files.push(filePath);
+        continue;
+      }
+
+      const doc = new PDFDocument({ size: 'A6', margin: 15 });
+      const stream = fs.createWriteStream(filePath);
+      doc.pipe(stream);
+      doc.font(fontPath);
+
+      let isFirstPage = true;
+
+      for (const task of tasks) {
+        for (const multiplier of [1, 2, 3]) {
+          if (!isFirstPage) doc.addPage();
+          isFirstPage = false;
+
+          const blank = await getOrCreatePrintedBlank(
+            task.id,
+            team.id,
+            multiplier,
+            task.maxPoints,
+          );
+          blanksCreated++;
+
+          doc.fontSize(10).fillColor('gray')
+            .text(`Команда: ${team.name}`, { align: 'center' });
+          doc.moveDown(0.2);
+          doc.fontSize(14).fillColor('black')
+            .text(`Задача: ${task.code} — ${task.title}`, { align: 'center' });
+          doc.moveDown(0.3);
+          doc.fontSize(11)
+            .text(task.description, { align: 'center', width: doc.page.width - 30 });
+          doc.moveDown(0.5);
+
+          const color = multiplier === 1 ? 'black' : multiplier === 2 ? 'blue' : 'red';
+          doc.fontSize(18).fillColor(color)
+            .text(`Множитель: ×${multiplier}`, { align: 'center' });
+          doc.moveDown(0.5);
+          doc.fillColor('black');
+
+          const qrDataUrl = await QRCode.toDataURL(`BLANK:${blank.code}`, {
+            width: 200, margin: 1, errorCorrectionLevel: 'M',
+            color: { dark: '#000000', light: '#ffffff' },
+          });
+          doc.image(qrDataUrl, { fit: [160, 160], align: 'center' });
+          doc.moveDown(0.3);
+          doc.fontSize(9).fillColor('gray')
+            .text('Отсканируйте представителем', { align: 'center' });
+        }
+      }
+
+      doc.end();
+      await new Promise<void>((resolve, reject) => {
+        stream.on('finish', () => resolve());
+        stream.on('error', reject);
+      });
+      files.push(filePath);
+    }
+
+    return res.json({
+      tournamentId,
+      teams: tournament.teams.length,
+      tasks: tasks.length,
+      blanks: blanksCreated,
+      files,
+    });
+  } catch (error) {
+    console.error('Ошибка предгенерации бланков:', error);
+    return res.status(500).json({ error: 'Не удалось сгенерировать бланки' });
   }
 });
 

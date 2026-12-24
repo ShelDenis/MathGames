@@ -16,7 +16,9 @@ export const createTaskSchema = z.object({
   title: z.string().min(1).max(200),
   description: z.string().min(1),
   maxPoints: z.number().int().positive(),
+  answer: z.string().min(1).max(500),
   tournamentId: z.string().uuid().optional(),
+  code: z.string().max(10).optional(),
 });
 
 export const createTournamentSchema = z.object({
@@ -31,7 +33,6 @@ export const createTeamSchema = z.object({
   tournamentId: z.string().uuid(),
 });
 
-// Жюри передаёт только вердикт — баллы вычисляются в Core из правил задачи.
 export const scoreSubmissionSchema = z.object({
   verdict: z.enum(['CORRECT', 'INCORRECT']),
 });
