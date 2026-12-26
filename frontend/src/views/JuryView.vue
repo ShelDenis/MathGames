@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { ref, onMounted, onUnmounted } from 'vue'
 import axios from 'axios'
 import { io, Socket } from 'socket.io-client'
 
@@ -7,124 +7,140 @@ const API_URL = 'http://localhost:3001/api'
 let socket: Socket
 
 interface Submission {
-  id: string
-  taskId: string
-  teamId: string
-  multiplier: number
-  status: string
-  task: { id: string; title: string; maxPoints: number }
-  team: { id: string; name: string }
-  image: { id: string; thumbnailPath: string; filePath: string }
+  id: string; taskId: string; teamId: string; multiplier: number;
+  task: { id: string; title: string; code: string; maxPoints: number; description?: string; answer?: string | null };
+  team: { id: string; name: string };
+  image: { id: string; filePath: string };
+  points?: number; status: string;
 }
 
-const submissions = ref<Submission[]>([])
-const selectedSubmission = ref<Submission | null>(null)
-const points = ref(0)
+const activeTab = ref<'queue' | 'history'>('queue')
+const queue = ref<Submission[]>([])
+const history = ref<Submission[]>([])
+const selected = ref<Submission | null>(null)
+const currentIndex = ref(0)
+const showCondition = ref(true)
+const showAnswer = ref(true)
 
-const loadSubmissions = async () => {
+const loadQueue = async () => {
   const { data } = await axios.get(`${API_URL}/submissions/pending`)
-  submissions.value = data
+  queue.value = data
+  if (queue.value.length > 0 && !selected.value) selectSub(queue.value[0], 0)
 }
 
-const selectSubmission = (sub: Submission) => {
-  selectedSubmission.value = sub
-  points.value = sub.task.maxPoints * sub.multiplier
+const loadHistory = async () => {
+  const { data } = await axios.get(`${API_URL}/submissions/scored`)
+  history.value = data
 }
 
-const scoreSubmission = async (isCorrect: boolean) => {
-  if (!selectedSubmission.value) return
-  
-  // Если правильно — ставим максимум (баллы задачи × множитель), если нет — 0
-  const points = isCorrect 
-    ? selectedSubmission.value.task.maxPoints * selectedSubmission.value.multiplier 
-    : 0
+const selectSub = (sub: Submission, index: number) => {
+  selected.value = sub
+  currentIndex.value = index
+}
 
+const imageUrl = (filePath: string) =>
+  `http://localhost:3001/uploads/${filePath}?token=${encodeURIComponent(localStorage.getItem('token') ?? '')}`
+
+const score = async (isCorrect: boolean) => {
+  if (!selected.value) return
+  const verdict = isCorrect ? 'CORRECT' : 'INCORRECT'
   try {
-    await axios.post(`${API_URL}/submissions/${selectedSubmission.value.id}/score`, {
-      points: points
-    })
-    
-    selectedSubmission.value = null // Сбрасываем выбор
-    await loadSubmissions() // Обновляем очередь
-  } catch (error) {
-    console.error('Ошибка выставления баллов:', error)
-    alert('Не удалось сохранить результат')
-  }
+    await axios.post(`${API_URL}/submissions/${selected.value.id}/score`, { verdict })
+    queue.value = queue.value.filter(s => s.id !== selected.value!.id)
+    await loadHistory()
+    if (queue.value.length > 0) {
+      selectSub(queue.value[Math.min(currentIndex.value, queue.value.length - 1)], currentIndex.value)
+    } else {
+      selected.value = null
+      loadQueue()
+    }
+  } catch (e) { console.error(e) }
+}
+
+const handleKeydown = (e: KeyboardEvent) => {
+  if (activeTab.value !== 'queue' || !selected.value) return
+  if (e.key === '1') score(true)
+  if (e.key === '2') score(false)
+  if (e.key === 'ArrowRight' && currentIndex.value < queue.value.length - 1) selectSub(queue.value[currentIndex.value + 1], currentIndex.value + 1)
+  if (e.key === 'ArrowLeft' && currentIndex.value > 0) selectSub(queue.value[currentIndex.value - 1], currentIndex.value - 1)
 }
 
 onMounted(() => {
-  loadSubmissions()
-
-  socket = io('http://localhost:3001')
-  socket.on('new_submission', () => {
-    loadSubmissions()
+  loadQueue()
+  window.addEventListener('keydown', handleKeydown)
+  socket = io(API_URL.replace('/api', ''), {
+    auth: { token: localStorage.getItem('token') ?? '' },
   })
+  socket.on('new_submission', loadQueue)
 })
-
-onUnmounted(() => {
-  socket?.disconnect()
-})
+onUnmounted(() => { window.removeEventListener('keydown', handleKeydown); socket?.disconnect() })
 </script>
 
 <template>
-  <div class="p-8 max-w-6xl mx-auto">
-    <h1 class="text-3xl font-bold mb-6">👨‍⚖️ Проверка работ</h1>
+  <div class="flex h-screen bg-gray-100 overflow-hidden">
+    <div class="w-80 flex flex-col border-r bg-white">
+      <div class="flex border-b">
+        <button @click="activeTab = 'queue'" :class="activeTab === 'queue' ? 'bg-blue-600 text-white' : 'bg-gray-100'" class="flex-1 py-3 font-bold">Очередь ({{ queue.length }})</button>
+        <button @click="activeTab = 'history'; loadHistory()" :class="activeTab === 'history' ? 'bg-blue-600 text-white' : 'bg-gray-100'" class="flex-1 py-3 font-bold">История</button>
+      </div>
+      <div class="flex-1 overflow-y-auto">
+        <div v-for="(sub, idx) in (activeTab === 'queue' ? queue : history)" :key="sub.id"
+             @click="selectSub(sub, idx)"
+             class="p-3 border-b cursor-pointer hover:bg-blue-50 transition"
+             :class="{ 'bg-blue-100 border-l-4 border-l-blue-600': selected?.id === sub.id }">
+          <div class="flex items-center gap-2">
+            <span class="bg-gray-800 text-white px-2 py-0.5 rounded text-xs font-mono font-bold">{{ sub.task.code }}</span>
+            <span class="text-sm font-semibold truncate">{{ sub.team.name }}</span>
+          </div>
+          <div class="text-xs text-gray-500 mt-1">×{{ sub.multiplier }} • {{ sub.task.title }}</div>
+        </div>
+        <div v-if="(activeTab === 'queue' ? queue : history).length === 0" class="p-8 text-center text-gray-400">Пусто</div>
+      </div>
+    </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
-      <!-- Очередь -->
-      <div>
-        <h2 class="text-xl font-semibold mb-4">Очередь ({{ submissions.length }})</h2>
-        <div class="space-y-2">
-          <div
-            v-for="sub in submissions"
-            :key="sub.id"
-            @click="selectSubmission(sub)"
-            class="p-4 border rounded cursor-pointer hover:bg-blue-50"
-            :class="{ 'bg-blue-100 border-blue-500': selectedSubmission?.id === sub.id }"
-          >
-            <div class="font-semibold">{{ sub.task.title }}</div>
-            <div class="text-sm text-gray-600">
-              Команда: {{ sub.team.name }} | Множитель: ×{{ sub.multiplier }}
+    <div class="flex-1 flex flex-col">
+      <div v-if="selected" class="flex-1 p-6 overflow-y-auto flex flex-col items-center">
+        <img :src="imageUrl(selected.image.filePath)" />
+        <div class="bg-white p-4 rounded-lg shadow w-full max-w-2xl">
+          <div class="flex justify-between items-center">
+            <div>
+              <div class="flex items-center gap-3">
+                <span class="bg-blue-600 text-white px-3 py-1 rounded font-mono font-bold text-lg">{{ selected.task.code }}</span>
+                <h3 class="text-xl font-bold">{{ selected.task.title }}</h3>
+              </div>
+              <p class="text-gray-600 mt-1">{{ selected.team.name }} • Множитель ×{{ selected.multiplier }} • Макс: {{ selected.task.maxPoints * selected.multiplier }}</p>
+            </div>
+            <div v-if="activeTab === 'history'" class="text-right">
+              <div class="text-sm text-gray-500">Текущий балл:</div>
+              <div class="text-3xl font-bold" :class="selected.points && selected.points > 0 ? 'text-green-600' : 'text-red-600'">{{ selected.points }}</div>
             </div>
           </div>
-        </div>
-      </div>
 
-      <!-- Проверка -->
-      <div v-if="selectedSubmission">
-        <h2 class="text-xl font-semibold mb-4">Проверка</h2>
-        <div class="border rounded p-4">
-          <img
-            :src="`http://localhost:3001/uploads/${selectedSubmission.image.filePath}`"
-            class="w-full mb-4 border rounded"
-            alt="Бланк"
-          />
-          <div class="mb-4">
-            <strong>Задача:</strong> {{ selectedSubmission.task.title }}<br />
-            <strong>Команда:</strong> {{ selectedSubmission.team.name }}<br />
-            <strong>Множитель:</strong> ×{{ selectedSubmission.multiplier }}<br />
-            <strong>Макс. баллов:</strong> {{ selectedSubmission.task.maxPoints * selectedSubmission.multiplier }}
+          <div class="flex gap-2 mt-3">
+            <button @click="showCondition = !showCondition" class="text-xs px-2 py-1 rounded border bg-white">
+              {{ showCondition ? '🙈 Скрыть условие' : '👁 Показать условие' }}
+            </button>
+            <button @click="showAnswer = !showAnswer" class="text-xs px-2 py-1 rounded border bg-white">
+              {{ showAnswer ? '🙈 Скрыть ответ' : '👁 Показать ответ' }}
+            </button>
           </div>
 
-          <!-- Новые кнопки проверки -->
-          <div class="flex gap-3 mt-6">
-            <button
-              @click="scoreSubmission(false)"
-              class="flex-1 bg-red-600 text-white py-4 rounded-lg hover:bg-red-700 font-bold text-lg transition shadow-sm"
-            >
-              ❌ Неправильно
-            </button>
-            <button
-              @click="scoreSubmission(true)"
-              class="flex-1 bg-green-600 text-white py-4 rounded-lg hover:bg-green-700 font-bold text-lg transition shadow-sm"
-            >
-              ✅ Правильно
-            </button>
+          <div v-if="showCondition" class="text-sm text-gray-700 whitespace-pre-wrap mt-2">
+            {{ selected.task.description ?? 'Условие не загружено' }}
+          </div>
+          <div v-if="showAnswer" class="text-sm font-semibold text-green-700 mt-2">
+            Правильный ответ: <span class="font-mono">{{ selected.task.answer ?? '—' }}</span>
           </div>
         </div>
       </div>
-      <div v-else class="text-center text-gray-500 py-12">
-        Выберите работу из очереди для проверки
+      <div v-else class="flex-1 flex items-center justify-center text-gray-400 text-2xl">Выберите работу слева</div>
+
+      <div v-if="selected && activeTab === 'queue'" class="border-t bg-white p-4 shadow-lg">
+        <div class="max-w-4xl mx-auto flex gap-4">
+          <button @click="score(false)" class="flex-1 bg-red-600 text-white py-6 rounded-xl text-2xl font-bold hover:bg-red-700 active:scale-95 transition">❌ НЕВЕРНО <span class="text-sm opacity-75 block">(2)</span></button>
+          <button @click="score(true)" class="flex-1 bg-green-600 text-white py-6 rounded-xl text-2xl font-bold hover:bg-green-700 active:scale-95 transition">✅ ВЕРНО <span class="text-sm opacity-75 block">(1)</span></button>
+        </div>
+        <p class="text-center text-xs text-gray-400 mt-2">Горячие клавиши: 1 / 2 — оценка, ← → — навигация</p>
       </div>
     </div>
   </div>

@@ -1,0 +1,30 @@
+// Схема Auth Service: только пользователи.
+// Членство в командах хранится в Core Service, а не в Auth.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  JURY
+  REPRESENTATIVE
+  COMPOSER
+  STUDENT
+}
+
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  password  String
+  name      String
+  role      Role     @default(STUDENT)
+  createdAt DateTime @default(now())
+
+  @@map("users")
+}

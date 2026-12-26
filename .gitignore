@@ -1,2 +1,23 @@
+# Dependencies
 node_modules/
+
+# Environment variables and secrets
 .env
+.env.*
+!.env.example
+
+# Build output
+dist/
+coverage/
+
+# Local uploads
+backend/uploads/*
+!backend/uploads/.gitkeep
+
+# Generated Prisma files
+/src/generated/prisma/
+
+# Logs and OS files
+*.log
+.DS_Store
+Thumbs.db
