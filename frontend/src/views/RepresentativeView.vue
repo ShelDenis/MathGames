@@ -26,6 +26,11 @@ const uploadStatus = ref<'idle' | 'uploading' | 'processing' | 'success' | 'erro
 const statusMessage = ref('')
 const recognizedQr = ref<RecognizedData | null>(null)
 const clientQrStatus = ref<'none' | 'found' | 'not_found'>('none')  // ← НОВОЕ
+const isAlreadyUploaded = ref(false)
+const uploadError = ref('')
+const showManualEntry = ref(false)
+const manualBlankCode = ref('')
+const isManualSubmitting = ref(false)
 
 const handleFileSelect = async (event: Event) => {
   const target = event.target as HTMLInputElement
@@ -144,10 +149,21 @@ const uploadImage = async () => {
     // подпишемся на socket, или событие может потеряться. Дальше статус
     // периодически обновляется до терминального (см. startStatusPolling).
     startStatusPolling()
-  } catch (error) {
-    uploadStatus.value = 'error'
-    statusMessage.value = 'Ошибка загрузки'
-    console.error('Ошибка загрузки изображения:', error)
+  } catch (error: any) {
+    // 🚀 НОВАЯ ЛОГИКА ОБРАБОТКИ ОШИБОК
+    if (error.response?.status === 409) {
+      // Бэкенд сообщил, что решение уже существует
+      uploadStatus.value = 'error'
+      statusMessage.value = '⚠️ Решение уже загружено'
+      uploadError.value = error.response.data.error || 'Эта задача уже была решена данной командой.'
+      selectedFile.value = null // Сбрасываем файл, чтобы можно было выбрать другой (если это ошибка)
+    } else {
+      // Любая другая ошибка (сеть, 500, 401 и т.д.)
+      uploadStatus.value = 'error'
+      statusMessage.value = 'Ошибка загрузки'
+      uploadError.value = 'Не удалось загрузить файл. Проверьте соединение или попробуйте позже.'
+      console.error('Ошибка загрузки изображения:', error)
+    }
   }
 }
 
@@ -187,7 +203,6 @@ const uploadImage = async () => {
 // Применяет результат обработки к интерфейсу. Используется и для realtime-события,
 // и для ответа HTTP-запроса статуса.
 const applyImageResult = (data: { imageId?: string; status?: string }) => {
-  // Игнорируем результаты от других изображений
   if (!currentImageId || data.imageId !== currentImageId) {
     return
   }
@@ -199,16 +214,15 @@ const applyImageResult = (data: { imageId?: string; status?: string }) => {
     recognizedQr.value = null
   } else if (data.status === 'needs_rescan') {
     uploadStatus.value = 'error'
-    statusMessage.value =
-      '⚠️ QR-код не распознан сервером. Переснимите бланк.'
+    statusMessage.value = '⚠️ QR-код не распознан сервером. Переснимите бланк.'
     recognizedQr.value = null
-  } else if (data.status === 'failed') {
+  } else if (data.status === 'failed' || data.status === 'duplicate') {
+    // 🚀 Единое понятное сообщение и для ошибок, и для дубликатов
     uploadStatus.value = 'error'
-    statusMessage.value = '❌ Ошибка обработки'
+    statusMessage.value = '❌ Ошибка: возможно, это решение уже было загружено ранее, или QR-код поврежден.'
+    uploadError.value = 'Повторная загрузка запрещена или не удалась'
     recognizedQr.value = null
   }
-  // Промежуточные статусы (uploaded/processing) игнорируем: обработка ещё
-  // идёт, опрос продолжится и вернёт терминальный результат.
 }
 
 // Запрашивает статус текущего изображения по HTTP (Core проверяет права: владелец или админ).
@@ -239,6 +253,45 @@ const stopStatusPolling = () => {
   if (statusTimer) {
     clearInterval(statusTimer)
     statusTimer = null
+  }
+}
+
+const submitManualCode = async () => {
+  if (!currentImageId || !manualBlankCode.value.trim()) return
+
+  isManualSubmitting.value = true
+  uploadError.value = ''
+
+  try {
+    const token = localStorage.getItem('token')
+    const response = await axios.post(
+      `${API_URL}/images/${currentImageId}/manual-resolve`,
+      { blankCode: manualBlankCode.value.trim() },
+      { headers: { Authorization: token ? `Bearer ${token}` : '' } }
+    )
+
+    if (response.data.success) {
+      uploadStatus.value = 'success'
+      statusMessage.value = '✅ Бланк успешно привязан вручную! Работа отправлена жюри.'
+      showManualEntry.value = false
+      manualBlankCode.value = ''
+      currentImageId = null // Сбрасываем, чтобы можно было загрузить следующий
+      stopStatusPolling()
+    }
+  } catch (error: any) {
+    uploadStatus.value = 'error'
+    if (error.response?.status === 409) {
+      uploadError.value = error.response.data.error || 'Это решение уже было загружено.'
+      statusMessage.value = '⚠️ Дубликат'
+    } else if (error.response?.status === 404) {
+      uploadError.value = 'Бланк с таким кодом не найден. Проверьте правильность ввода.'
+      statusMessage.value = '❌ Код не найден'
+    } else {
+      uploadError.value = 'Ошибка при привязке бланка. Попробуйте снова.'
+      statusMessage.value = '❌ Ошибка сервера'
+    }
+  } finally {
+    isManualSubmitting.value = false
   }
 }
 
@@ -343,6 +396,52 @@ onUnmounted(() => {
              uploadStatus === 'success' ? '✅' : '❌' }}
         </span>
         <span>{{ statusMessage }}</span>
+      </div>
+    </div>
+
+    <!-- 🚀 Детальное сообщение об ошибке (например, о дубликате) -->
+    <div v-if="uploadError && uploadStatus === 'error'" class="mt-4 p-4 bg-yellow-50 border border-yellow-300 rounded-lg text-yellow-900">
+      <div class="flex items-start gap-3">
+        <span class="text-xl">⚠️</span>
+        <div>
+          <p class="font-semibold mb-1">Загрузка отклонена:</p>
+          <p class="text-sm">{{ uploadError }}</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- 📝 Кнопка и форма для ручного ввода (показывается, если есть текущее изображение или произошла ошибка) -->
+    <div class="mt-6 text-center border-t pt-4">
+      <button
+        @click="showManualEntry = !showManualEntry"
+        class="text-sm text-blue-600 hover:text-blue-800 underline font-medium flex items-center justify-center gap-1 mx-auto"
+      >
+        <span>📝</span> Ввести код бланка вручную (если QR не читается)
+      </button>
+
+      <div v-if="showManualEntry" class="mt-4 p-4 bg-blue-50 border border-blue-200 rounded-lg text-left">
+        <label class="block text-sm font-semibold text-gray-800 mb-2">
+          Введите код, напечатанный на бланке:
+        </label>
+        <div class="flex gap-2">
+          <input
+            v-model="manualBlankCode"
+            type="text"
+            placeholder="Например: 45989"
+            class="flex-1 p-2 border border-gray-300 rounded focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none"
+            @keyup.enter="submitManualCode"
+          />
+          <button
+            @click="submitManualCode"
+            :disabled="isManualSubmitting || !manualBlankCode.trim()"
+            class="px-4 py-2 bg-green-600 text-white rounded hover:bg-green-700 disabled:bg-gray-400 disabled:cursor-not-allowed font-medium transition-colors"
+          >
+            {{ isManualSubmitting ? 'Привязка...' : 'Привязать' }}
+          </button>
+        </div>
+        <p class="text-xs text-gray-600 mt-2">
+          💡 Система найдёт команду и задачу по этому коду и привяжет их к загруженному выше фото.
+        </p>
       </div>
     </div>
 

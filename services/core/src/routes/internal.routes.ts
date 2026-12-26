@@ -198,26 +198,21 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
     const image = await prisma.blankImage.findUnique({ where: { id: imageId } });
     if (!image) return res.status(404).json({ error: 'Изображение не найдено' });
 
-    const currentStatus = image.status as BlankStatus;
     let finalStatus: 'READY' | 'NEEDS_RESCAN' | 'FAILED' = status;
     let submissionId: string | null = null;
-    let submissionWasCreated = false;
+    let isDuplicate = false; // 🚀 Флаг для выхода из транзакции
 
-    // [187] Если решение уже существует, фото не должно стать FAILED.
     if (status === 'FAILED') {
-      const existingSubmission = await prisma.submission.findUnique({
-        where: { imageId },
-        select: { id: true },
-      });
+      const existingSubmission = await prisma.submission.findUnique({ where: { imageId }, select: { id: true } });
       if (existingSubmission) {
-        // Решение есть — оставляем READY/текущий, не портим фото.
-        finalStatus = canTransitionBlank(currentStatus, 'READY') ? 'READY' : currentStatus as any;
+        finalStatus = 'READY'; 
         submissionId = existingSubmission.id;
       }
     }
 
     if (status === 'READY') {
-      const resolvedCode = extractBlankCode(qrData, blankCode);
+      const resolvedCode = (blankCode && blankCode.trim()) ? blankCode.trim() : (qrData ? qrData.trim().replace(/^BLANK:/i, '') : null);
+      
       if (!resolvedCode) {
         finalStatus = 'NEEDS_RESCAN';
       } else {
@@ -225,90 +220,60 @@ router.post('/images/:imageId/processed', async (req: Request, res: Response) =>
           where: { code: resolvedCode },
           include: { task: true, team: true },
         });
+
         if (!blank) {
           finalStatus = 'NEEDS_RESCAN';
         } else {
-          // [187] ОДНА транзакция: Submission + BlankImage.update + bump версии.
-          // При повторе решение находится по imageId, фото всё равно
-          // переводится в READY, дубль Submission не создаётся.
+          // 🚀 ТРАНЗАКЦИЯ: только данные, БЕЗ res.status()
           const result = await prisma.$transaction(async (tx) => {
-            const existing = await tx.submission.findUnique({
-              where: { imageId }, select: { id: true },
+            const existingByImage = await tx.submission.findUnique({ where: { imageId }, select: { id: true } });
+            if (existingByImage) {
+              await tx.blankImage.update({ where: { id: imageId }, data: { status: 'READY', thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null, qrData: qrData ?? null } });
+              return { id: existingByImage.id, created: false, isDuplicate: false };
+            }
+
+            const existingByTeamTask = await tx.submission.findFirst({
+              where: { teamId: blank.teamId, taskId: blank.taskId },
+              select: { id: true }
             });
-            if (existing) {
-              await tx.blankImage.update({
-                where: { id: imageId },
-                data: {
-                  status: 'READY',
-                  thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
-                  qrData: qrData ?? null,
-                },
-              });
-              return { id: existing.id, created: false };
+
+            if (existingByTeamTask) {
+              console.log(`🚫 Дубликат: команда ${blank.teamId} уже загружала задачу ${blank.taskId}`);
+              // Ставим FAILED, чтобы фронтенд не висел в PROCESSING
+              await tx.blankImage.update({ where: { id: imageId }, data: { status: 'FAILED' } });
+              return { id: existingByTeamTask.id, created: false, isDuplicate: true }; // 🚀 Возвращаем флаг
             }
 
             await bumpScoreboardVersion(tx, blank.task?.tournamentId ?? null);
             const created = await tx.submission.create({
-              data: {
-                taskId: blank.taskId,
-                teamId: blank.teamId,
-                multiplier: blank.multiplier,
-                status: 'PENDING_REVIEW',
-                imageId,
-              },
-              select: { id: true },
+              data: { taskId: blank.taskId, teamId: blank.teamId, multiplier: blank.multiplier, status: 'PENDING_REVIEW', imageId },
+              select: { id: true }
             });
 
-            await tx.blankImage.update({
-              where: { id: imageId },
-              data: {
-                status: 'READY',
-                thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
-                qrData: qrData ?? null,
-              },
-            });
-
-            return { id: created.id, created: true };
+            await tx.blankImage.update({ where: { id: imageId }, data: { status: 'READY', thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null, qrData: qrData ?? null } });
+            return { id: created.id, created: true, isDuplicate: false };
           });
+
           submissionId = result.id;
-          submissionWasCreated = result.created;
+          isDuplicate = result.isDuplicate; // 🚀 Читаем флаг ПОСЛЕ транзакции
         }
       }
     }
 
-    // Если READY-ветка не выполнялась (NEEDS_RESCAN / FAILED) — обновляем фото
-    // отдельно, но с проверкой допустимого перехода.
-    if (finalStatus !== 'READY') {
-      if (canTransitionBlank(currentStatus, finalStatus as BlankStatus)) {
-        await prisma.blankImage.update({
-          where: { id: imageId },
-          data: {
-            status: finalStatus,
-            thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null,
-            qrData: qrData ?? null,
-          },
-        });
-      } else {
-        // Недопустимый переход (например, READY -> FAILED) — не портим запись.
-        finalStatus = currentStatus as any;
-      }
+    // 🚀 ОТПРАВКА ОТВЕТА КЛИЕНТУ (строго один раз, вне транзакции!)
+    if (isDuplicate) {
+      return res.status(409).json({ error: 'Решение для этой задачи уже было загружено данной командой.' });
     }
 
-    if (submissionId && submissionWasCreated) {
-      const submission = await prisma.submission.findUnique({
-        where: { id: submissionId }, include: { task: true, team: true, image: true },
+    if (finalStatus !== 'READY') {
+      await prisma.blankImage.update({
+        where: { id: imageId },
+        data: { status: finalStatus, thumbnailPath: thumbnailPath ? path.basename(thumbnailPath) : null, qrData: qrData ?? null },
       });
-      if (submission) await publishGatewayEvent('new_submission', submission);
     }
-    await publishGatewayEvent('image_processed', {
-      imageId,
-      status: finalStatus.toLowerCase(),
-      submissionId,
-      qrData: qrData ?? null,
-      uploadedBy: image.uploadedBy,
-    });
 
     return res.json({ imageId, status: finalStatus, submissionId });
+
   } catch (error) {
     console.error('Core: ошибка сохранения результата обработки:', error);
     return res.status(500).json({ error: 'Не удалось сохранить результат обработки' });

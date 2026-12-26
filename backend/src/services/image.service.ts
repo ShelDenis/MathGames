@@ -1,6 +1,7 @@
 import sharp from 'sharp';
 import jsQR from 'jsqr';
 import path from 'path';
+import { getIO } from '../config/socket';
 
 const coreUrl = (process.env.CORE_SERVICE_URL ?? 'http://localhost:3003').replace(/\/$/, '');
 const internalSecret = process.env.INTERNAL_SERVICE_SECRET ?? '';
@@ -12,6 +13,7 @@ async function reportToCore(imageId: string, payload: {
   blankCode?: string | null;
 }) {
   if (!internalSecret) throw new Error('INTERNAL_SERVICE_SECRET не задан в backend/.env');
+  
   const response = await fetch(`${coreUrl}/api/internal/images/${encodeURIComponent(imageId)}/processed`, {
     method: 'POST',
     headers: {
@@ -21,10 +23,18 @@ async function reportToCore(imageId: string, payload: {
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(5000),
   });
+
+  // 🚀 СПЕЦИАЛЬНАЯ ОБРАБОТКА ДУБЛИКАТА: не считаем это ошибкой
+  if (response.status === 409) {
+    console.warn(`⚠️ Дубликат для imageId=${imageId}. Завершаем задачу без повторных попыток.`);
+    return { imageId, status: 'duplicate', submissionId: null };
+  }
+
   if (!response.ok) {
     const details = await response.text().catch(() => '');
     throw new Error(`Core не сохранил результат обработки (HTTP ${response.status}): ${details}`);
   }
+  
   return response.json() as Promise<{ imageId: string; status: string; submissionId: string | null }>;
 }
 

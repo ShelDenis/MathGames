@@ -119,27 +119,42 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       return res.status(503).json({ error: 'Core Service не смог зарегистрировать изображение' });
     }
 
+    // 🛡️ ПРОВЕРКА НА ДУБЛИКАТ (Лишний try { здесь был удален, он ломал структуру скобок)
+    // const { teamId, taskId, requestId } = req.body;
+
+    // if (!teamId || !taskId) {
+    //   fs.unlink(req.file.path, () => undefined); // Очищаем файл при ошибке
+    //   return res.status(400).json({ error: 'Не указаны teamId или taskId' });
+    // }
+
+    // const existingSubmission = await prisma.submission.findFirst({
+    //   where: {
+    //     teamId: teamId,
+    //     taskId: taskId,
+    //   }
+    // });
+
+    // if (existingSubmission) {
+    //   fs.unlink(req.file.path, () => undefined); // Очищаем файл при дубликате
+    //   return res.status(409).json({ 
+    //     error: 'Решение для этой задачи уже было загружено данной командой. Повторная загрузка запрещена.' 
+    //   });
+    // }
+
     // [112] Канонический путь от Core — именно он должен попасть в очередь.
     const canonicalPath = blankImage.filePath;
     const localPath = path.basename(req.file.path);
     const canonicalFullPath = path.join(uploadDir, canonicalPath);
 
-    // Если Core вернул другой путь, значит это повтор с тем же uploadRequestId.
-    // Новую копию удаляем ТОЛЬКО после того, убедились, что канонический
-    // оригинал реально лежит на диске: иначе (ответ Core потерян, оригинал
-    // удалён) мы потеряли бы обе копии и осталась бы пустая запись.
     if (canonicalPath !== localPath) {
       if (fs.existsSync(canonicalFullPath)) {
-        // Оригинал на месте — новая копия лишняя.
         fs.unlink(req.file.path, () => undefined);
       } else {
-        // Оригинал потерян — новая копия становится оригиналом.
         fs.renameSync(req.file.path, canonicalFullPath);
         console.warn(`Канонический оригинал ${canonicalPath} отсутствовал, восстановлен из копии повторной загрузки`);
       }
     }
 
-    // Проверяем, что оригинал реально есть на диске (вдруг его удалили).
     if (!fs.existsSync(canonicalFullPath)) {
       return res.status(503).json({ error: 'Оригинал изображения не найден на диске' });
     }
@@ -147,17 +162,11 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
     try {
       await enqueueImage({
         imageId: blankImage.id,
-        filePath: canonicalFullPath, // ← канонический путь, не req.file.path
+        filePath: canonicalFullPath,
         uploadedById: req.user!.id,
       });
     } catch (queueError) {
       console.error('Не удалось добавить изображение в очередь:', queueError);
-      // Постановку задания НЕ откатываем отметкой FAILED: между записью фото
-      // в Core и заданием в Redis возможен сбой процесса. Запись остаётся в
-      // PROCESSING, и worker восстанавливает её сам: recoverStuckImages при
-      // старте (и периодически) перезаводит зависшие изображения в очередь по
-      // тому же imageId — BullMQ дедуплицирует задание, повторное распознавание
-      // не создаёт второе решение (Submission идемпотентен по imageId).
       return res.status(503).json({ error: 'Очередь обработки изображений недоступна, попробуйте позже' });
     }
 
@@ -167,7 +176,8 @@ router.post('/', authMiddleware, requireRole('REPRESENTATIVE', 'ADMIN'), upload.
       message: 'Изображение добавлено в очередь обработки',
     });
 
-  } catch (error) {
+  } catch (error) { 
+    // <-- ЭТОТ CATCH ТЕПЕРЬ ПРАВИЛЬНО ЗАКРЫВАЕТ САМЫЙ ПЕРВЫЙ try { В НАЧАЛЕ ФУНКЦИИ
     console.error('Ошибка загрузки:', error);
     res.status(500).json({ error: 'Ошибка загрузки файла' });
   }
